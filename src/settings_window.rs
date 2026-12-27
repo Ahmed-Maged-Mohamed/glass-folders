@@ -1,520 +1,413 @@
 use crate::actions::{post_action, AppAction};
 use crate::config::{GlassOverride, GlassStyle};
-use std::cell::RefCell;
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGE, TBS_AUTOTICKS};
-const TBM_GETPOS: u32 = 0x0400;
-use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA,
-    HMENU, IDC_ARROW, SW_SHOW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_HSCROLL, WM_SETFONT,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+use crate::desktop::RectF;
+use crate::glass::{GlassSurface, GraphicsContext};
+use crate::renderer::*;
+use std::{cell::RefCell, rc::Rc};
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+};
+use windows::Win32::UI::{
+    Controls::Dialogs::*,
+    Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+    WindowsAndMessaging::*,
 };
 
-const ID_BLUR: isize = 201;
-const ID_TINT_OPACITY: isize = 202;
-const ID_BORDER_OPACITY: isize = 203;
-const ID_CORNER_RADIUS: isize = 204;
-const ID_SNAP_GRID: isize = 205;
-const ID_PICK_COLOR: isize = 210;
-const ID_RESET: isize = 211;
-const ID_CLOSE: isize = 212;
-
-struct GlobalSettingsState {
+const WIDTH: f32 = 444.0;
+const ROWS: [(&str, i32, i32, &str); 5] = [
+    ("Blur", 0, 60, "px"),
+    ("Tint", 5, 90, "%"),
+    ("Highlight", 0, 80, "%"),
+    ("Corners", 6, 48, "px"),
+    ("Snap grid", 1, 48, "px"),
+];
+fn preset(id: usize) -> GlassStyle {
+    let mut s = GlassStyle::default();
+    match id {
+        0 => {
+            s.tint_color = [27, 51, 73];
+            s.tint_opacity = 0.12;
+            s.blur_radius = 7.0;
+            s.border_opacity = 0.56;
+        }
+        1 => {
+            s.tint_color = [44, 59, 80];
+            s.tint_opacity = 0.32;
+            s.blur_radius = 32.0;
+        }
+        2 => {
+            s.tint_color = [14, 16, 25];
+            s.tint_opacity = 0.68;
+            s.blur_radius = 24.0;
+            s.border_opacity = 0.24;
+        }
+        _ => {}
+    }
+    s
+}
+struct Panel {
+    gfx: Rc<GraphicsContext>,
+    surface: GlassSurface,
+    dpi: f32,
     glass: GlassStyle,
-    snap_grid: i32,
-    blur_slider: HWND,
-    tint_slider: HWND,
-    border_slider: HWND,
-    radius_slider: HWND,
-    snap_slider: HWND,
-    blur_val: HWND,
-    tint_val: HWND,
-    border_val: HWND,
-    radius_val: HWND,
-    snap_val: HWND,
-    custom_colors: [COLORREF; 16],
+    snap: i32,
+    folder: Option<String>,
+    title: String,
+    drag: Option<usize>,
+    focus: usize,
 }
-
-fn set_label(hwnd: HWND, text: &str) {
-    let h = HSTRING::from(text);
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(h.as_ptr()));
-    }
-}
-
-fn sync_global_labels(st: &GlobalSettingsState) {
-    set_label(st.blur_val, &format!("{} px", st.glass.blur_radius.round() as i32));
-    set_label(st.tint_val, &format!("{}%", (st.glass.tint_opacity * 100.0).round() as i32));
-    set_label(st.border_val, &format!("{}%", (st.glass.border_opacity * 100.0).round() as i32));
-    set_label(st.radius_val, &format!("{} px", st.glass.corner_radius.round() as i32));
-    set_label(st.snap_val, &format!("{} px", st.snap_grid));
-}
-
-unsafe extern "system" fn global_settings_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<GlobalSettingsState>;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let cell = &*ptr;
-
-    match msg {
-        WM_HSCROLL => {
-            let mut st = cell.borrow_mut();
-            st.glass.blur_radius =
-                SendMessageW(st.blur_slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f32;
-            st.glass.tint_opacity =
-                SendMessageW(st.tint_slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f32 / 100.0;
-            st.glass.border_opacity =
-                SendMessageW(st.border_slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f32 / 100.0;
-            st.glass.corner_radius =
-                SendMessageW(st.radius_slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f32;
-            st.snap_grid =
-                (SendMessageW(st.snap_slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32).max(1);
-            sync_global_labels(&st);
-            post_action(AppAction::ApplyGlobalStyle {
-                glass: st.glass,
-                snap_grid: st.snap_grid,
-            });
-            return LRESULT(0);
+impl Panel {
+    fn height(&self) -> f32 {
+        if self.folder.is_some() {
+            204.0
+        } else {
+            392.0
         }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as isize;
-            if id == ID_PICK_COLOR {
-                let (initial, mut custom) = {
-                    let st = cell.borrow();
-                    let [r, g, b] = st.glass.tint_color;
-                    (
-                        COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16)),
-                        st.custom_colors,
-                    )
-                };
-                let mut cc = CHOOSECOLORW {
-                    lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-                    hwndOwner: hwnd,
-                    rgbResult: initial,
-                    lpCustColors: custom.as_mut_ptr(),
-                    Flags: CC_FULLOPEN | CC_RGBINIT,
-                    ..Default::default()
-                };
-                if ChooseColorW(&mut cc).as_bool() {
-                    let mut st = cell.borrow_mut();
-                    let c = cc.rgbResult.0;
-                    st.glass.tint_color = [(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8];
-                    st.custom_colors = custom;
-                    post_action(AppAction::ApplyGlobalStyle {
-                        glass: st.glass,
-                        snap_grid: st.snap_grid,
-                    });
-                }
-                return LRESULT(0);
-            }
-            if id == ID_RESET {
-                let mut st = cell.borrow_mut();
-                st.glass = GlassStyle::default();
-                st.snap_grid = 16;
-                SendMessageW(st.blur_slider, TBM_SETPOS, WPARAM(1), LPARAM(st.glass.blur_radius as isize));
-                SendMessageW(st.tint_slider, TBM_SETPOS, WPARAM(1), LPARAM((st.glass.tint_opacity * 100.0) as isize));
-                SendMessageW(st.border_slider, TBM_SETPOS, WPARAM(1), LPARAM((st.glass.border_opacity * 100.0) as isize));
-                SendMessageW(st.radius_slider, TBM_SETPOS, WPARAM(1), LPARAM(st.glass.corner_radius as isize));
-                SendMessageW(st.snap_slider, TBM_SETPOS, WPARAM(1), LPARAM(st.snap_grid as isize));
-                sync_global_labels(&st);
-                post_action(AppAction::ApplyGlobalStyle {
-                    glass: st.glass,
-                    snap_grid: st.snap_grid,
-                });
-                return LRESULT(0);
-            }
-            if id == ID_CLOSE {
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            return LRESULT(0);
-        }
-        windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Box::from_raw(ptr);
-            return LRESULT(0);
-        }
-        _ => {}
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-unsafe fn create_slider_row(
-    parent: HWND,
-    hinst: windows::Win32::Foundation::HMODULE,
-    font: windows::Win32::Graphics::Gdi::HGDIOBJ,
-    y: i32,
-    label: &str,
-    id: isize,
-    min: i32,
-    max: i32,
-    pos: i32,
-) -> (HWND, HWND) {
-    let h_lbl = HSTRING::from(label);
-    let lbl = CreateWindowExW(
-        Default::default(),
-        w!("STATIC"),
-        PCWSTR(h_lbl.as_ptr()),
-        WS_CHILD | WS_VISIBLE,
-        18,
-        y + 4,
-        118,
-        20,
-        parent,
-        None,
-        hinst,
-        None,
-    )
-    .unwrap_or_default();
-    SendMessageW(lbl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-    let slider = CreateWindowExW(
-        Default::default(),
-        w!("msctls_trackbar32"),
-        w!(""),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(TBS_AUTOTICKS),
-        140,
-        y,
-        175,
-        28,
-        parent,
-        HMENU(id as _),
-        hinst,
-        None,
-    )
-    .unwrap_or_default();
-    let range = ((max as u32) << 16) | (min as u32 & 0xFFFF);
-    SendMessageW(slider, TBM_SETRANGE, WPARAM(1), LPARAM(range as isize));
-    SendMessageW(slider, TBM_SETPOS, WPARAM(1), LPARAM(pos as isize));
-
-    let val = CreateWindowExW(
-        Default::default(),
-        w!("STATIC"),
-        w!(""),
-        WS_CHILD | WS_VISIBLE,
-        322,
-        y + 4,
-        56,
-        20,
-        parent,
-        None,
-        hinst,
-        None,
-    )
-    .unwrap_or_default();
-    SendMessageW(val, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-    (slider, val)
-}
-
-pub fn open_global_settings_window(glass: GlassStyle, snap_grid: i32) {
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class_name = w!("GlassFoldersSettingsWindow");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(global_settings_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: class_name,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as _,
-            ),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-
-        let Ok(hwnd) = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class_name,
-            w!("Glass Folders — Appearance Settings"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            404,
-            308,
-            None,
-            None,
-            hinst,
-            None,
-        ) else {
-            return;
-        };
-
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        let (blur_slider, blur_val) = create_slider_row(
-            hwnd,
-            hinst,
-            font,
-            18,
-            "Blur Radius:",
-            ID_BLUR,
-            0,
-            60,
-            glass.blur_radius.round() as i32,
-        );
-        let (tint_slider, tint_val) = create_slider_row(
-            hwnd,
-            hinst,
-            font,
-            56,
-            "Tint Opacity:",
-            ID_TINT_OPACITY,
-            5,
-            90,
-            (glass.tint_opacity * 100.0).round() as i32,
-        );
-        let (border_slider, border_val) = create_slider_row(
-            hwnd,
-            hinst,
-            font,
-            94,
-            "Border Highlight:",
-            ID_BORDER_OPACITY,
-            0,
-            80,
-            (glass.border_opacity * 100.0).round() as i32,
-        );
-        let (radius_slider, radius_val) = create_slider_row(
-            hwnd,
-            hinst,
-            font,
-            132,
-            "Corner Radius:",
-            ID_CORNER_RADIUS,
-            6,
-            48,
-            glass.corner_radius.round() as i32,
-        );
-        let (snap_slider, snap_val) = create_slider_row(
-            hwnd,
-            hinst,
-            font,
-            170,
-            "Snap Grid:",
-            ID_SNAP_GRID,
-            1,
-            48,
-            snap_grid,
-        );
-
-        let color_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Tint Color…"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            18,
-            218,
-            106,
-            30,
-            hwnd,
-            HMENU(ID_PICK_COLOR as _),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        SendMessageW(color_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let reset_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Reset Defaults"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            136,
-            218,
-            116,
-            30,
-            hwnd,
-            HMENU(ID_RESET as _),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        SendMessageW(reset_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let close_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Done"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            290,
-            218,
-            88,
-            30,
-            hwnd,
-            HMENU(ID_CLOSE as _),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        SendMessageW(close_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let state = Box::new(RefCell::new(GlobalSettingsState {
-            glass,
-            snap_grid,
-            blur_slider,
-            tint_slider,
-            border_slider,
-            radius_slider,
-            snap_slider,
-            blur_val,
-            tint_val,
-            border_val,
-            radius_val,
-            snap_val,
-            custom_colors: [COLORREF(0); 16],
-        }));
-        sync_global_labels(&state.borrow());
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+    fn rows(&self) -> std::ops::Range<usize> {
+        if self.folder.is_some() {
+            1..2
+        } else {
+            0..5
+        }
     }
-}
-
-struct OverrideState {
-    folder_id: String,
-    tint_color: [u8; 3],
-    tint_opacity: f32,
-    tint_slider: HWND,
-    tint_val: HWND,
-    custom_colors: [COLORREF; 16],
-}
-
-unsafe extern "system" fn override_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<OverrideState>;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    fn y(&self, i: usize) -> f32 {
+        if self.folder.is_some() {
+            88.0
+        } else {
+            132.0 + 36.0 * i as f32
+        }
     }
-    let cell = &*ptr;
-
-    match msg {
-        WM_HSCROLL => {
-            let mut st = cell.borrow_mut();
-            st.tint_opacity =
-                SendMessageW(st.tint_slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f32 / 100.0;
-            set_label(
-                st.tint_val,
-                &format!("{}%", (st.tint_opacity * 100.0).round() as i32),
-            );
+    fn values(&self) -> [i32; 5] {
+        let s = self.glass;
+        [
+            s.blur_radius.round() as i32,
+            (100.0 * s.tint_opacity).round() as i32,
+            (100.0 * s.border_opacity).round() as i32,
+            s.corner_radius.round() as i32,
+            self.snap,
+        ]
+    }
+    fn update(&mut self, i: usize, v: i32) {
+        let v = v.clamp(ROWS[i].1, ROWS[i].2);
+        match i {
+            0 => self.glass.blur_radius = v as f32,
+            1 => self.glass.tint_opacity = v as f32 / 100.0,
+            2 => self.glass.border_opacity = v as f32 / 100.0,
+            3 => self.glass.corner_radius = v as f32,
+            _ => self.snap = v,
+        }
+        self.apply();
+    }
+    fn apply(&self) {
+        if let Some(id) = &self.folder {
             post_action(AppAction::ApplyFolderOverride {
-                folder_id: st.folder_id.clone(),
+                folder_id: id.clone(),
                 style_override: Some(GlassOverride {
-                    tint_color: Some(st.tint_color),
-                    tint_opacity: Some(st.tint_opacity),
+                    tint_color: Some(self.glass.tint_color),
+                    tint_opacity: Some(self.glass.tint_opacity),
                 }),
-            });
-            return LRESULT(0);
+            })
+        } else {
+            post_action(AppAction::ApplyGlobalStyle {
+                glass: self.glass,
+                snap_grid: self.snap,
+            })
         }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as isize;
-            if id == ID_PICK_COLOR {
-                let (initial, mut custom) = {
-                    let st = cell.borrow();
-                    let [r, g, b] = st.tint_color;
-                    (
-                        COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16)),
-                        st.custom_colors,
-                    )
-                };
-                let mut cc = CHOOSECOLORW {
-                    lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-                    hwndOwner: hwnd,
-                    rgbResult: initial,
-                    lpCustColors: custom.as_mut_ptr(),
-                    Flags: CC_FULLOPEN | CC_RGBINIT,
-                    ..Default::default()
-                };
-                if ChooseColorW(&mut cc).as_bool() {
-                    let mut st = cell.borrow_mut();
-                    let c = cc.rgbResult.0;
-                    st.tint_color = [(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8];
-                    st.custom_colors = custom;
-                    post_action(AppAction::ApplyFolderOverride {
-                        folder_id: st.folder_id.clone(),
-                        style_override: Some(GlassOverride {
-                            tint_color: Some(st.tint_color),
-                            tint_opacity: Some(st.tint_opacity),
-                        }),
-                    });
-                }
-                return LRESULT(0);
-            }
-            if id == ID_RESET {
-                let fid = cell.borrow().folder_id.clone();
-                post_action(AppAction::ApplyFolderOverride {
-                    folder_id: fid,
-                    style_override: None,
-                });
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-            if id == ID_CLOSE {
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            return LRESULT(0);
-        }
-        windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Box::from_raw(ptr);
-            return LRESULT(0);
-        }
-        _ => {}
+        self.draw();
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    fn draw(&self) {
+        unsafe {
+            let ctx = &self.surface.d2d_ctx;
+            let h = self.height();
+            ctx.BeginDraw();
+            ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            let backdrop = BackdropContext {
+                d2d_factory: &self.gfx.d2d_factory,
+                blurred_wallpaper: None,
+                monitor_rect: RECT::default(),
+                downscale: 1.0,
+                window_pos_px: (0, 0),
+                dpi_scale: self.dpi,
+            };
+            draw_frosted_glass_card(
+                ctx,
+                &backdrop,
+                WIDTH,
+                h,
+                24.0,
+                GlassStyle {
+                    tint_color: [13, 21, 34],
+                    tint_opacity: 0.88,
+                    ..Default::default()
+                },
+                false,
+            );
+            let rect = |x, y, w, h| RectF { x, y, w, h };
+            let pill = |r: RectF, radius, c| {
+                if let Ok(b) = ctx.CreateSolidColorBrush(&c, None) {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(r),
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &b,
+                    );
+                }
+            };
+            let text = |s: &str, r: RectF, size, center| {
+                if let Some(fmt) = make_text_format(
+                    &self.gfx.dwrite_factory,
+                    size,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    if center {
+                        DWRITE_TEXT_ALIGNMENT_CENTER
+                    } else {
+                        DWRITE_TEXT_ALIGNMENT_LEADING
+                    },
+                ) {
+                    draw_shadowed_text(ctx, &fmt, s, r, color(1.0, 1.0, 1.0, 0.98));
+                }
+            };
+            let button = |name: &str, x, y, selected| {
+                let r = rect(x, y, 124.0, 36.0);
+                pill(
+                    r,
+                    12.0,
+                    if selected {
+                        color(0.12, 0.46, 0.79, 0.93)
+                    } else {
+                        color(1.0, 1.0, 1.0, 0.115)
+                    },
+                );
+                text(name, r, 13.0, true);
+            };
+            text(&self.title, rect(26.0, 14.0, 390.0, 36.0), 21.0, false);
+            if self.folder.is_none() {
+                for (i, label) in ["Crystal", "Frosted", "Smoky"].iter().enumerate() {
+                    button(
+                        label,
+                        24.0 + i as f32 * 136.0,
+                        64.0,
+                        self.glass == preset(i),
+                    );
+                }
+            }
+            let accent = color(0.45, 0.82, 1.0, 1.0);
+            for i in self.rows() {
+                let (label, min, max, unit) = ROWS[i];
+                let y = self.y(i);
+                let v = self.values()[i];
+                text(label, rect(26.0, y - 15.0, 96.0, 30.0), 13.0, false);
+                let progress = 220.0 * ((v - min) as f32 / (max - min) as f32).clamp(0.0, 1.0);
+                pill(
+                    rect(126.0, y - 2.0, 220.0, 4.0),
+                    2.0,
+                    color(1.0, 1.0, 1.0, 0.24),
+                );
+                pill(rect(126.0, y - 2.0, progress, 4.0), 2.0, accent);
+                if i == self.focus {
+                    pill(
+                        rect(115.0 + progress, y - 11.0, 22.0, 22.0),
+                        11.0,
+                        color(0.45, 0.82, 1.0, 0.26),
+                    );
+                }
+                pill(rect(119.0 + progress, y - 7.0, 14.0, 14.0), 7.0, accent);
+                text(
+                    &format!("{v} {unit}"),
+                    rect(358.0, y - 15.0, 68.0, 30.0),
+                    13.0,
+                    true,
+                );
+            }
+            button("Tint color", 24.0, h - 60.0, false);
+            let [r, g, b] = self.glass.tint_color;
+            pill(
+                rect(33.0, h - 49.0, 14.0, 14.0),
+                7.0,
+                color(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0),
+            );
+            button(
+                if self.folder.is_some() {
+                    "Use global"
+                } else {
+                    "Reset"
+                },
+                160.0,
+                h - 60.0,
+                false,
+            );
+            button("Done", 296.0, h - 60.0, true);
+            let _ = ctx.EndDraw(None, None);
+            self.surface.present();
+        }
+    }
 }
-
-pub fn open_folder_override_window(
-    folder_id: String,
-    folder_title: &str,
-    effective: GlassStyle,
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<Panel>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(ptr));
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    let Ok(mut p) = (*ptr).try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, w, l);
+    };
+    let x = (l.0 as i16) as f32 / p.dpi;
+    let y = ((l.0 >> 16) as i16) as f32 / p.dpi;
+    match msg {
+        WM_KEYDOWN => {
+            let i = p.focus;
+            let v = p.values()[i];
+            match w.0 {
+                13 | 27 => {
+                    drop(p);
+                    let _ = DestroyWindow(hwnd);
+                }
+                37 => p.update(i, v - 1),
+                39 => p.update(i, v + 1),
+                38 | 40 | 9 => {
+                    if p.folder.is_none() {
+                        p.focus = (i + if w.0 == 38 { 4 } else { 1 }) % 5;
+                        p.draw();
+                    }
+                }
+                _ => {}
+            }
+        }
+        WM_LBUTTONDOWN | WM_MOUSEMOVE => {
+            if msg == WM_LBUTTONDOWN {
+                if y < 54.0 {
+                    drop(p);
+                    return SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        WPARAM(HTCAPTION as usize),
+                        LPARAM(0),
+                    );
+                }
+                if let Some(i) = p
+                    .rows()
+                    .find(|&i| (y - p.y(i)).abs() < 16.0 && (112.0..360.0).contains(&x))
+                {
+                    p.focus = i;
+                    p.drag = Some(i);
+                    SetCapture(hwnd);
+                }
+                if let Some(i) = (0..3).find(|i| {
+                    (24.0 + 136.0 * (*i as f32)..148.0 + 136.0 * (*i as f32)).contains(&x)
+                }) {
+                    if p.folder.is_none() && (64.0..100.0).contains(&y) {
+                        p.glass = preset(i);
+                        p.apply();
+                    }
+                    if (p.height() - 60.0..p.height() - 24.0).contains(&y) {
+                        match i {
+                            0 => {
+                                let [r, g, b] = p.glass.tint_color;
+                                let mut colors = [COLORREF(0); 16];
+                                let mut cc = CHOOSECOLORW {
+                                    lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                                    hwndOwner: hwnd,
+                                    rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
+                                    lpCustColors: colors.as_mut_ptr(),
+                                    Flags: CC_FULLOPEN | CC_RGBINIT,
+                                    ..Default::default()
+                                };
+                                drop(p);
+                                if ChooseColorW(&mut cc).as_bool() && IsWindow(hwnd).as_bool() {
+                                    let mut p = (*ptr).borrow_mut();
+                                    let [r, g, b, _] = cc.rgbResult.0.to_le_bytes();
+                                    p.glass.tint_color = [r, g, b];
+                                    p.apply();
+                                }
+                                return LRESULT(0);
+                            }
+                            1 if p.folder.is_none() => {
+                                p.glass = GlassStyle::default();
+                                p.snap = 16;
+                                p.apply();
+                            }
+                            _ => {
+                                if i == 1 {
+                                    post_action(AppAction::ApplyFolderOverride {
+                                        folder_id: p.folder.clone().unwrap(),
+                                        style_override: None,
+                                    });
+                                }
+                                drop(p);
+                                let _ = DestroyWindow(hwnd);
+                                return LRESULT(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(i) = p.drag {
+                let (_, min, max, _) = ROWS[i];
+                let v = min
+                    + (((x - 126.0) / 220.0).clamp(0.0, 1.0) * (max - min) as f32).round() as i32;
+                if v != p.values()[i] {
+                    p.update(i, v)
+                } else if msg == WM_LBUTTONDOWN {
+                    p.draw()
+                }
+            }
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            p.drag = None;
+            drop(p);
+            if msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
+        }
+        _ => {
+            drop(p);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+    }
+    LRESULT(0)
+}
+pub fn show(
+    gfx: Rc<GraphicsContext>,
+    glass: GlassStyle,
+    snap: i32,
+    folder: Option<String>,
+    title: String,
 ) {
     unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class_name = w!("GlassFoldersOverrideWindow");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(override_wndproc),
+        let class = w!("GlassFoldersAppearance");
+        let hinst =
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(panel_proc),
             hInstance: hinst.into(),
-            lpszClassName: class_name,
+            lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as _,
-            ),
             ..Default::default()
-        };
-        RegisterClassW(&wc);
-
-        let title = HSTRING::from(format!("Folder Glass Override — {}", folder_title));
+        });
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let area = crate::desktop::work_area_for_point(pt.x, pt.y);
+        let cx = (area.left + area.right) / 2;
+        let cy = (area.top + area.bottom) / 2;
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class_name,
-            PCWSTR(title.as_ptr()),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            404,
-            162,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+            class,
+            w!("Glass Folders Appearance"),
+            WS_POPUP,
+            cx,
+            cy,
+            1,
+            1,
             None,
             None,
             hinst,
@@ -522,84 +415,41 @@ pub fn open_folder_override_window(
         ) else {
             return;
         };
-
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        let (tint_slider, tint_val) = create_slider_row(
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let width = (WIDTH * dpi).round() as i32;
+        let height = (if folder.is_some() { 204.0 } else { 392.0 } * dpi).round() as i32;
+        let _ = SetWindowPos(
             hwnd,
-            hinst,
-            font,
-            20,
-            "Tint Opacity:",
-            ID_TINT_OPACITY,
-            5,
-            90,
-            (effective.tint_opacity * 100.0).round() as i32,
+            HWND_TOP,
+            cx - width / 2,
+            cy - height / 2,
+            width,
+            height,
+            SWP_NOACTIVATE,
         );
-        set_label(
-            tint_val,
-            &format!("{}%", (effective.tint_opacity * 100.0).round() as i32),
+        let Ok(surface) = GlassSurface::new(&gfx, hwnd, dpi) else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        let focus = if folder.is_some() { 1 } else { 0 };
+        let p = Panel {
+            gfx,
+            surface,
+            glass,
+            snap,
+            folder,
+            title,
+            dpi,
+            focus,
+            drag: None,
+        };
+        p.draw();
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            Box::into_raw(Box::new(RefCell::new(p))) as isize,
         );
-
-        let color_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Pick Tint Color…"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            18,
-            72,
-            116,
-            30,
-            hwnd,
-            HMENU(ID_PICK_COLOR as _),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        SendMessageW(color_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let reset_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Use Global"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            144,
-            72,
-            106,
-            30,
-            hwnd,
-            HMENU(ID_RESET as _),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        SendMessageW(reset_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let close_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Done"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            290,
-            72,
-            88,
-            30,
-            hwnd,
-            HMENU(ID_CLOSE as _),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        SendMessageW(close_btn, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-
-        let state = Box::new(RefCell::new(OverrideState {
-            folder_id,
-            tint_color: effective.tint_color,
-            tint_opacity: effective.tint_opacity,
-            tint_slider,
-            tint_val,
-            custom_colors: [COLORREF(0); 16],
-        }));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
     }
 }

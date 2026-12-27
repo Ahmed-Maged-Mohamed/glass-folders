@@ -1,25 +1,24 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FileOpenDialog, FOLDERID_AppsFolder, IEnumShellItems, IFileOpenDialog,
+    BHID_EnumItems, FOLDERID_AppsFolder, FileOpenDialog, IEnumShellItems, IFileOpenDialog,
     IShellItem, SHGetKnownFolderItem, FOS_FILEMUSTEXIST, FOS_NODEREFERENCELINKS, KF_FLAG_DEFAULT,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindow,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA,
-    IDC_ARROW, LBN_DBLCLK, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_GETITEMDATA, LB_RESETCONTENT,
-    LB_SETCURSEL, LB_SETITEMDATA, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, IDC_ARROW, LBN_DBLCLK, LBS_NOTIFY,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETITEMDATA, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMDATA, MSG,
+    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 #[derive(Debug, Clone)]
@@ -73,20 +72,28 @@ pub fn enumerate_installed_apps() -> Vec<InstalledApp> {
 
 /// Opens the modern Windows File Picker to select an .exe, .lnk, or any file.
 pub fn pick_file_dialog(owner: HWND) -> Option<PathBuf> {
+    pick_source(owner, false, w!("Add App or File to Glass Folder"))
+}
+pub fn pick_source(owner: HWND, directory: bool, title: PCWSTR) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let mut opts = dialog.GetOptions().ok()?;
         // Keep .lnk shortcuts as .lnk instead of dereferencing so custom args/icons are preserved
         opts = opts | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS;
+        if directory {
+            opts |= windows::Win32::UI::Shell::FOS_PICKFOLDERS;
+        }
         let _ = dialog.SetOptions(opts);
-        let _ = dialog.SetTitle(w!("Add App or File to Glass Folder"));
+        let _ = dialog.SetTitle(title);
         if dialog.Show(owner).is_err() {
             return None;
         }
         let item = dialog.GetResult().ok()?;
         let path_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = path_pwstr.to_string().ok()?;
+        let path_str = path_pwstr.to_string();
+        windows::Win32::System::Com::CoTaskMemFree(Some(path_pwstr.0.cast()));
+        let path_str = path_str.ok()?;
         Some(PathBuf::from(path_str))
     }
 }
@@ -171,9 +178,13 @@ unsafe extern "system" fn picker_wndproc(
                 let mut state = state_cell.borrow_mut();
                 let sel = SendMessageW(state.list_hwnd, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                 if sel >= 0 {
-                    let app_idx =
-                        SendMessageW(state.list_hwnd, LB_GETITEMDATA, WPARAM(sel as usize), LPARAM(0))
-                            .0 as usize;
+                    let app_idx = SendMessageW(
+                        state.list_hwnd,
+                        LB_GETITEMDATA,
+                        WPARAM(sel as usize),
+                        LPARAM(0),
+                    )
+                    .0 as usize;
                     if let Some(app) = state.all_apps.get(app_idx) {
                         state.selected = Some(app.clone());
                     }
@@ -200,7 +211,9 @@ unsafe extern "system" fn picker_wndproc(
 
 /// Opens a searchable modal Installed Apps picker (Start Menu + Microsoft Store/UWP).
 pub fn show_app_picker(owner: HWND) -> Option<InstalledApp> {
-    let apps = enumerate_installed_apps();
+    pick_apps(owner, enumerate_installed_apps(), false)
+}
+pub fn pick_apps(owner: HWND, apps: Vec<InstalledApp>, search: bool) -> Option<InstalledApp> {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("GlassFoldersAppPicker");
@@ -220,7 +233,11 @@ pub fn show_app_picker(owner: HWND) -> Option<InstalledApp> {
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class_name,
-            w!("Add Installed App"),
+            if search {
+                w!("Search Glass Folders")
+            } else {
+                w!("Add Installed App")
+            },
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             x,
             y,
@@ -238,7 +255,11 @@ pub fn show_app_picker(owner: HWND) -> Option<InstalledApp> {
             Default::default(),
             w!("EDIT"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             16,
             14,
             372,
@@ -276,7 +297,7 @@ pub fn show_app_picker(owner: HWND) -> Option<InstalledApp> {
         let ok_btn = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Add App"),
+            if search { w!("Open") } else { w!("Add App") },
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             210,
             398,
@@ -329,6 +350,24 @@ pub fn show_app_picker(owner: HWND) -> Option<InstalledApp> {
             if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 PostQuitMessage(0);
                 break;
+            }
+            if msg.message == 0x100 && (msg.hwnd == search_hwnd || msg.hwnd == list_hwnd) {
+                match msg.wParam.0 {
+                    13 | 27 => {
+                        SendMessageW(
+                            hwnd,
+                            WM_COMMAND,
+                            WPARAM(if msg.wParam.0 == 13 { ID_OK } else { ID_CANCEL } as usize),
+                            LPARAM(0),
+                        );
+                        continue;
+                    }
+                    38 | 40 if msg.hwnd == search_hwnd => {
+                        SendMessageW(list_hwnd, msg.message, msg.wParam, msg.lParam);
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -392,6 +431,9 @@ unsafe extern "system" fn rename_wndproc(
 
 /// Simple modal dialog to rename a folder.
 pub fn prompt_rename_dialog(owner: HWND, current_title: &str) -> Option<String> {
+    prompt_name(owner, current_title, false)
+}
+pub fn prompt_name(owner: HWND, current_title: &str, workspace: bool) -> Option<String> {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("GlassFoldersRenameDialog");
@@ -411,7 +453,11 @@ pub fn prompt_rename_dialog(owner: HWND, current_title: &str) -> Option<String> 
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class_name,
-            w!("Rename Folder"),
+            if workspace {
+                w!("New workspace")
+            } else {
+                w!("Rename Folder")
+            },
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             x,
             y,
@@ -430,7 +476,11 @@ pub fn prompt_rename_dialog(owner: HWND, current_title: &str) -> Option<String> 
             Default::default(),
             w!("EDIT"),
             PCWSTR(h_title.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             16,
             18,
             292,
@@ -446,7 +496,11 @@ pub fn prompt_rename_dialog(owner: HWND, current_title: &str) -> Option<String> 
         let ok_btn = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Rename"),
+            if workspace {
+                w!("Create")
+            } else {
+                w!("Rename")
+            },
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             132,
             60,
@@ -497,6 +551,15 @@ pub fn prompt_rename_dialog(owner: HWND, current_title: &str) -> Option<String> 
                 PostQuitMessage(0);
                 break;
             }
+            if msg.message == 0x100 && msg.hwnd == edit_hwnd && matches!(msg.wParam.0, 13 | 27) {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    WPARAM(if msg.wParam.0 == 13 { ID_OK } else { ID_CANCEL } as usize),
+                    LPARAM(0),
+                );
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -509,15 +572,15 @@ pub fn prompt_rename_dialog(owner: HWND, current_title: &str) -> Option<String> 
     }
 }
 
-fn center_on_owner(owner: HWND, w: i32, h: i32) -> (i32, i32) {
+fn center_on_owner(_owner: HWND, w: i32, h: i32) -> (i32, i32) {
     unsafe {
-        if !owner.is_invalid() {
-            let mut rc = RECT::default();
-            if GetWindowRect(owner, &mut rc).is_ok() {
-                let cx = (rc.left + rc.right) / 2;
-                let cy = (rc.top + rc.bottom) / 2;
-                return ((cx - w / 2).max(20), (cy - h / 2).max(20));
-            }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
+            let area = crate::desktop::work_area_for_point(pt.x, pt.y);
+            return (
+                (area.left + area.right - w) / 2,
+                (area.top + area.bottom - h) / 2,
+            );
         }
     }
     (CW_USEDEFAULT, CW_USEDEFAULT)

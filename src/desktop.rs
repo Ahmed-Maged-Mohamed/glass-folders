@@ -58,6 +58,7 @@ pub struct CardMetrics {
 impl CardMetrics {
     /// Computes mobile-style consistent card unit dimensions in DIPs, or uses
     /// an explicit `custom_size` when the user has freely resized the folder.
+    #[cfg(test)]
     pub fn compute(grid: GridLayout, scale: CardScale) -> Self {
         Self::compute_with_size(grid, scale, None)
     }

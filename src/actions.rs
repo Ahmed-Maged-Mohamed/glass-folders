@@ -63,6 +63,8 @@ pub enum AppAction {
         style_override: Option<GlassOverride>,
     },
     OpenConfigFile,
+    Tools(u32),
+    DropIcon(String, usize, i32, i32),
     Quit,
 }
 
@@ -89,4 +91,12 @@ pub fn post_action(action: AppAction) {
 
 pub fn drain_actions() -> Vec<AppAction> {
     ACTION_QUEUE.with(|q| q.borrow_mut().drain(..).collect())
+}
+
+pub fn resume_queue() {
+    if ACTION_QUEUE.with(|q| !q.borrow().is_empty()) {
+        CONTROLLER_HWND.with(|c| unsafe {
+            let _ = PostMessageW(*c.borrow(), WM_APP_ACTION, WPARAM(0), LPARAM(0));
+        });
+    }
 }

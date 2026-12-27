@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_AppsFolder, IShellItemImageFactory, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
-    SHCreateItemInKnownFolder, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    FOLDERID_AppsFolder, IShellItemImageFactory, SHCreateItemFromParsingName,
+    SHCreateItemInKnownFolder, KNOWN_FOLDER_FLAG, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 
 pub struct IconCache {
@@ -150,6 +150,8 @@ unsafe fn hbitmap_to_d2d_bitmap(
         }
     }
 
+    // Trim transparent shell padding and center on a square without stretching.
+    let (pixels, width, height) = normalize_icon(pixels, width, height);
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -184,26 +186,12 @@ pub fn launch_target(target: &FolderItemTarget) {
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect();
-                let _ = ShellExecuteW(
-                    None,
-                    open,
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
+                let _ = ShellExecuteW(None, open, PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
             }
             FolderItemTarget::AppUserModelId(aumid) => {
                 let shell_path = format!(r"shell:AppsFolder\{}", aumid);
                 let h = HSTRING::from(shell_path);
-                let _ = ShellExecuteW(
-                    None,
-                    open,
-                    PCWSTR(h.as_ptr()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
+                let _ = ShellExecuteW(None, open, PCWSTR(h.as_ptr()), None, None, SW_SHOWNORMAL);
             }
         }
     }
@@ -228,4 +216,44 @@ pub fn open_file_location(target: &FolderItemTarget) {
             );
         }
     }
+}
+
+fn normalize_icon(pixels: Vec<u8>, w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (idx, p) in pixels.chunks_exact(4).enumerate() {
+        if p[3] < 12 {
+            continue;
+        }
+        let (x, y) = (idx as u32 % w, idx as u32 / w);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    if left >= right || top >= bottom {
+        return (pixels, w, h);
+    }
+    let side = (right - left).max(bottom - top);
+    if w == side && h == side {
+        return (pixels, w, h);
+    }
+    let mut out = vec![0; (side * side * 4) as usize];
+    for y in top..bottom {
+        let src = ((y * w + left) * 4) as usize;
+        let dst = (((y - top + (side - (bottom - top)) / 2) * side + (side - (right - left)) / 2)
+            * 4) as usize;
+        let n = ((right - left) * 4) as usize;
+        out[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
+    }
+    (out, side, side)
+}
+#[test]
+fn icon_padding() {
+    let mut p = vec![0; 64];
+    p[23] = 255;
+    p[27] = 255;
+    let (out, w, h) = normalize_icon(p, 4, 4);
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(out[3], 255);
+    assert_eq!(out[7], 255);
 }

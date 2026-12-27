@@ -124,6 +124,8 @@ impl FolderItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FolderConfig {
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
     pub id: String,
     pub title: String,
     pub x: i32,
@@ -141,6 +143,7 @@ impl FolderConfig {
     pub fn new(title: impl Into<String>, x: i32, y: i32, grid: GridLayout) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
+            directory: None,
             title: title.into(),
             x,
             y,
@@ -155,6 +158,12 @@ impl FolderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     #[serde(default)]
+    pub auto_hide: bool,
+    #[serde(default)]
+    pub active: String,
+    #[serde(default)]
+    pub workspaces: std::collections::BTreeMap<String, Vec<FolderConfig>>,
+    #[serde(default)]
     pub scale: CardScale,
     #[serde(default = "default_snap_grid")]
     pub snap_grid: i32,
@@ -162,7 +171,6 @@ pub struct AppConfig {
     pub lock_positions: bool,
     #[serde(default)]
     pub glass: GlassStyle,
-    #[serde(default)]
     pub folders: Vec<FolderConfig>,
 }
 
@@ -213,6 +221,9 @@ impl Default for AppConfig {
         )));
 
         Self {
+            auto_hide: false,
+            active: String::new(),
+            workspaces: Default::default(),
             scale: CardScale::Medium,
             snap_grid: default_snap_grid(),
             lock_positions: false,
@@ -242,7 +253,7 @@ pub fn config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let portable = dir.join("config.toml");
-            if portable.exists() {
+            if portable.exists() || portable.with_extension("toml.bak").exists() {
                 return portable;
             }
         }
@@ -253,39 +264,152 @@ pub fn config_path() -> PathBuf {
         .join("config.toml")
 }
 
-pub fn load_from_path(path: &Path) -> AppConfig {
-    match fs::read_to_string(path) {
-        Ok(contents) => toml::from_str(&contents).unwrap_or_default(),
-        Err(_) => AppConfig::default(),
+impl FolderConfig {
+    pub fn add(&mut self, item: FolderItem) -> bool {
+        if self.directory.is_some()
+            || self.items.iter().any(|i| match (&i.target, &item.target) {
+                (FolderItemTarget::FilePath(a), FolderItemTarget::FilePath(b)) => {
+                    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+                }
+                (a, b) => a == b,
+            })
+        {
+            return false;
+        }
+        self.items.push(item);
+        true
+    }
+    pub fn refresh(&mut self) -> bool {
+        let Some(dir) = &self.directory else {
+            return false;
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                !p.file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("desktop.ini"))
+            })
+            .collect();
+        paths.sort();
+        if paths
+            .iter()
+            .map(|p| FolderItemTarget::FilePath(p.clone()))
+            .eq(self.items.iter().map(|i| i.target.clone()))
+        {
+            return false;
+        }
+        self.items = paths.into_iter().map(FolderItem::from_path).collect();
+        true
     }
 }
-
+impl AppConfig {
+    pub fn switch(&mut self, name: String) {
+        if name == self.active {
+            return;
+        }
+        let next = self.workspaces.remove(&name).unwrap_or_default();
+        let old = std::mem::replace(&mut self.active, name);
+        self.workspaces
+            .insert(old, std::mem::replace(&mut self.folders, next));
+    }
+    pub fn validate(&self) -> bool {
+        self.glass.corner_radius.is_finite()
+            && self.glass.tile_corner_radius.is_finite()
+            && !self.workspaces.contains_key(&self.active)
+            && (1..=1024).contains(&self.snap_grid)
+            && (0.0..=100.0).contains(&self.glass.blur_radius)
+            && [self.glass.tint_opacity, self.glass.border_opacity]
+                .iter()
+                .all(|v| (0.0..=1.0).contains(v))
+            && [&self.folders]
+                .into_iter()
+                .chain(self.workspaces.values())
+                .all(|folders| {
+                    let mut ids = std::collections::HashSet::new();
+                    folders.iter().all(|f| {
+                        f.style_override
+                            .and_then(|o| o.tint_opacity)
+                            .is_none_or(|v| v.is_finite())
+                            && ids.insert(&f.id)
+                            && (1..=32).contains(&f.grid.rows)
+                            && (1..=32).contains(&f.grid.cols)
+                            && f.x.abs_diff(0) < 1000000
+                            && f.y.abs_diff(0) < 1000000
+                            && f.custom_size.map_or(true, |(x, y)| {
+                                (68.0..=920.0).contains(&x) && (60.0..=680.0).contains(&y)
+                            })
+                    })
+                })
+    }
+}
+pub fn load_from_path(path: &Path) -> std::io::Result<AppConfig> {
+    let cfg: AppConfig =
+        toml::from_str(&fs::read_to_string(path)?).map_err(std::io::Error::other)?;
+    if !cfg.validate() {
+        return Err(std::io::Error::other("Invalid layout"));
+    }
+    Ok(cfg)
+}
 pub fn save_to_path(config: &AppConfig, path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let serialized = toml::to_string_pretty(config)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, serialized)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let mut clean = config.clone();
+    for f in clean
+        .folders
+        .iter_mut()
+        .chain(clean.workspaces.values_mut().flatten())
+    {
+        if f.directory.is_some() {
+            f.items.clear();
+        }
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let serialized = toml::to_string_pretty(&clean).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        use std::io::Write;
+        let mut file = fs::File::create_new(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if path.exists() && load_from_path(path).is_ok() {
+            fs::copy(path, path.with_extension("toml.bak"))?;
+        }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
-
-pub fn load_or_init() -> (AppConfig, PathBuf) {
+pub fn load_or_init() -> std::io::Result<(AppConfig, PathBuf)> {
     let path = config_path();
-    if path.exists() {
-        (load_from_path(&path), path)
-    } else {
+    let backup = path.with_extension("toml.bak");
+    if !path.try_exists()? && !backup.try_exists()? {
         let cfg = AppConfig::default();
-        let _ = save_to_path(&cfg, &path);
-        (cfg, path)
+        save_to_path(&cfg, &path)?;
+        return Ok((cfg, path));
+    }
+    match load_from_path(&path) {
+        Ok(cfg) => Ok((cfg, path)),
+        Err(_) => {
+            if path.try_exists()? {
+                fs::copy(
+                    &path,
+                    path.with_extension(format!("{}.invalid", Uuid::new_v4())),
+                )?;
+            }
+            let cfg = load_from_path(&backup)?;
+            save_to_path(&cfg, &path)?;
+            crate::notice("Recovered your last backup. Any unreadable layout was preserved beside the configuration.");
+            Ok((cfg, path))
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,22 +430,80 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_config_falls_back_to_default() {
-        let tmp = std::env::temp_dir().join(format!("glass_corrupt_{}.toml", Uuid::new_v4()));
-        fs::write(&tmp, "not valid = [ toml").unwrap();
-        let loaded = load_from_path(&tmp);
-        let _ = fs::remove_file(&tmp);
-        assert_eq!(loaded.folders.len(), 2);
-        assert_eq!(loaded.scale, CardScale::Medium);
+    fn refuses_corrupt_config() {
+        let tmp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::write(&tmp, "bad = [").unwrap();
+        assert!(load_from_path(&tmp).is_err());
+        fs::remove_file(tmp).unwrap();
     }
-
+    #[test]
+    fn switch_preserves_layout() {
+        let mut a = AppConfig::default();
+        let before = a.folders.clone();
+        a.switch("Work".into());
+        assert!(a.folders.is_empty());
+        a.switch(String::new());
+        assert_eq!(a.folders, before);
+    }
+    #[test]
+    fn ignore_duplicate() {
+        let mut a = AppConfig::default();
+        assert!(!a.folders[0].add(FolderItem::from_path(r"C:\WINDOWS\Explorer.exe".into())));
+    }
+    #[test]
+    fn backup_preserved() {
+        let p = std::env::temp_dir().join(format!("{}.toml", Uuid::new_v4()));
+        let mut a = AppConfig::default();
+        save_to_path(&a, &p).unwrap();
+        a.switch("Work".into());
+        save_to_path(&a, &p).unwrap();
+        assert_eq!(load_from_path(&p).unwrap(), a);
+        assert_eq!(
+            load_from_path(&p.with_extension("toml.bak"))
+                .unwrap()
+                .folders
+                .len(),
+            2
+        );
+        fs::remove_file(&p).unwrap();
+        fs::remove_file(p.with_extension("toml.bak")).unwrap();
+    }
+    #[test]
+    fn reject_incomplete_layout() {
+        assert!(toml::from_str::<AppConfig>("").is_err());
+        assert!(toml::from_str::<AppConfig>("unrelated=true").is_err());
+        let mut c = AppConfig::default();
+        c.folders[0].grid.rows = 0;
+        assert!(!c.validate());
+    }
+    #[test]
+    fn smart_folder_tracks_directory_without_persisting_files() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("Example.txt");
+        fs::write(&p, "Example").unwrap();
+        let mut c = AppConfig::default();
+        let f = &mut c.folders[0];
+        f.directory = Some(dir.clone());
+        assert!(f.refresh());
+        assert_eq!(f.items.len(), 1);
+        assert!(!f.refresh());
+        let cfg = dir.join("layout.toml");
+        save_to_path(&c, &cfg).unwrap();
+        assert!(load_from_path(&cfg).unwrap().folders[0].items.is_empty());
+        fs::remove_file(cfg).unwrap();
+        fs::remove_file(p).unwrap();
+        assert!(c.folders[0].refresh());
+        assert!(c.folders[0].items.is_empty());
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn atomic_save_and_reload() {
         let tmp = std::env::temp_dir().join(format!("glass_save_{}.toml", Uuid::new_v4()));
         let mut cfg = AppConfig::default();
         cfg.folders[0].title = "Work Tools".into();
         save_to_path(&cfg, &tmp).unwrap();
-        let loaded = load_from_path(&tmp);
+        let loaded = load_from_path(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
         assert_eq!(loaded.folders[0].title, "Work Tools");
     }
@@ -329,8 +511,17 @@ mod tests {
     #[test]
     fn clean_display_name_strips_extensions() {
         assert_eq!(clean_display_name(Path::new(r"C:\Apps\Code.lnk")), "Code");
-        assert_eq!(clean_display_name(Path::new(r"C:\Windows\notepad.exe")), "notepad");
-        assert_eq!(clean_display_name(Path::new(r"C:\Users\pc\Notes.txt")), "Notes.txt");
-        assert_eq!(clean_display_name(Path::new(r"C:\Projects\MyFolder")), "MyFolder");
+        assert_eq!(
+            clean_display_name(Path::new(r"C:\Windows\notepad.exe")),
+            "notepad"
+        );
+        assert_eq!(
+            clean_display_name(Path::new(r"C:\Users\pc\Notes.txt")),
+            "Notes.txt"
+        );
+        assert_eq!(
+            clean_display_name(Path::new(r"C:\Projects\MyFolder")),
+            "MyFolder"
+        );
     }
 }

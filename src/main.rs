@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod features;
+use features::notice;
 mod actions;
 mod app_picker;
 mod config;
@@ -15,11 +17,13 @@ mod wallpaper;
 
 use actions::{drain_actions, post_action, set_controller_hwnd, AppAction, WM_APP_ACTION};
 use app_picker::{pick_file_dialog, prompt_rename_dialog, show_app_picker};
-use config::{load_or_init, save_to_path, AppConfig, CardScale, FolderConfig, FolderItem, GridLayout};
+use config::{
+    load_or_init, save_to_path, AppConfig, CardScale, FolderConfig, FolderItem, GridLayout,
+};
 use folder_window::FolderWindow;
 use glass::GraphicsContext;
 use popup_window::PopupWindow;
-use settings_window::{open_folder_override_window, open_global_settings_window};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,7 +34,9 @@ use tray::{
     TRAY_SCALE_SMALL, TRAY_SETTINGS, TRAY_STARTUP, WM_TRAY_ICON,
 };
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -43,6 +49,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 struct AppController {
+    undo: Vec<AppConfig>,
+    last_style: Option<std::time::Instant>,
+    edit: bool,
+    scan: Option<std::thread::JoinHandle<Vec<FolderConfig>>>,
+    last_scan: std::time::Instant,
     gfx: Rc<GraphicsContext>,
     config: AppConfig,
     config_path: PathBuf,
@@ -58,14 +69,16 @@ thread_local! {
 
 impl AppController {
     fn save(&self) {
-        let _ = save_to_path(&self.config, &self.config_path);
+        if let Err(e) = save_to_path(&self.config, &self.config_path) {
+            notice(&format!("Layout was not saved. {e}"));
+        }
     }
 
     fn other_folders_for(&self, exclude_id: &str) -> Vec<(String, String)> {
         self.config
             .folders
             .iter()
-            .filter(|f| f.id != exclude_id)
+            .filter(|f| f.id != exclude_id && f.directory.is_none())
             .map(|f| (f.id.clone(), f.title.clone()))
             .collect()
     }
@@ -111,7 +124,82 @@ impl AppController {
     }
 
     fn handle_action(&mut self, action: AppAction) {
+        if self.last_style.is_some()
+            && !matches!(
+                &action,
+                AppAction::ApplyGlobalStyle { .. } | AppAction::ApplyFolderOverride { .. }
+            )
+        {
+            self.save();
+            self.last_style = None;
+        }
+        let smart = |id: &String| {
+            self.config
+                .folders
+                .iter()
+                .any(|f| &f.id == id && f.directory.is_some())
+        };
+        if match &action {
+            AppAction::AddPaths { folder_id, .. }
+            | AppAction::PromptAddApp(folder_id)
+            | AppAction::PromptAddFile(folder_id)
+            | AppAction::ReorderItem { folder_id, .. }
+            | AppAction::RemoveItem { folder_id, .. } => smart(folder_id),
+            AppAction::MoveItemToFolder {
+                from_folder,
+                to_folder,
+                ..
+            } => smart(from_folder) || smart(to_folder),
+            _ => false,
+        } {
+            notice("Smart folders follow their directory. Change the files in Explorer.");
+            return;
+        }
+        let style = matches!(
+            &action,
+            AppAction::ApplyGlobalStyle { .. } | AppAction::ApplyFolderOverride { .. }
+        );
+        let grouped = style
+            && self
+                .last_style
+                .is_some_and(|t| t.elapsed().as_millis() < 750);
+        self.last_style = style.then(std::time::Instant::now);
+        let snapshot = (!grouped
+            && !matches!(
+                &action,
+                AppAction::Tools(2001)
+                    | AppAction::OpenPopup(_)
+                    | AppAction::ClosePopup
+                    | AppAction::DestroyPopupNow
+                    | AppAction::OpenGlobalSettings
+                    | AppAction::OpenFolderOverrideSettings(_)
+            ))
+        .then(|| self.config.clone());
+        self.dispatch(action);
+        if let Some(c) = snapshot {
+            if c != self.config {
+                if self.undo.len() >= 20 {
+                    self.undo.remove(0);
+                }
+                self.undo.push(c);
+            }
+        }
+    }
+    fn dispatch(&mut self, action: AppAction) {
         match action {
+            AppAction::Tools(id) => self.tools(id),
+            AppAction::DropIcon(from_folder, item_index, x, y) => {
+                if let Some((id, _)) = self.folders.iter().find(|(id, w)| {
+                    let r = w.rect();
+                    **id != from_folder && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+                }) {
+                    post_action(AppAction::MoveItemToFolder {
+                        from_folder,
+                        item_index,
+                        to_folder: id.clone(),
+                    });
+                }
+            }
             AppAction::OpenPopup(fid) => {
                 if let Some(old) = self.popup.take() {
                     let same = old.folder_id == fid;
@@ -156,7 +244,7 @@ impl AppController {
             AppAction::AddPaths { folder_id, paths } => {
                 if let Some(fc) = self.config.folders.iter_mut().find(|f| f.id == folder_id) {
                     for p in paths {
-                        fc.items.push(FolderItem::from_path(p));
+                        fc.add(FolderItem::from_path(p));
                     }
                     self.save();
                     self.sync_all_windows();
@@ -170,7 +258,7 @@ impl AppController {
                     .unwrap_or(self.controller_hwnd);
                 if let Some(app) = show_app_picker(owner) {
                     if let Some(fc) = self.config.folders.iter_mut().find(|f| f.id == folder_id) {
-                        fc.items.push(FolderItem::from_aumid(app.name, app.aumid));
+                        fc.add(FolderItem::from_aumid(app.name, app.aumid));
                         self.save();
                         self.sync_all_windows();
                     }
@@ -184,7 +272,7 @@ impl AppController {
                     .unwrap_or(self.controller_hwnd);
                 if let Some(path) = pick_file_dialog(owner) {
                     if let Some(fc) = self.config.folders.iter_mut().find(|f| f.id == folder_id) {
-                        fc.items.push(FolderItem::from_path(path));
+                        fc.add(FolderItem::from_path(path));
                         self.save();
                         self.sync_all_windows();
                     }
@@ -233,24 +321,31 @@ impl AppController {
                 item_index,
                 to_folder,
             } => {
-                let removed = self
+                if from_folder == to_folder {
+                    return;
+                }
+                let Some(item) = self
                     .config
                     .folders
-                    .iter_mut()
+                    .iter()
                     .find(|f| f.id == from_folder)
-                    .and_then(|f| {
-                        if item_index < f.items.len() {
-                            Some(f.items.remove(item_index))
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(item) = removed {
-                    if let Some(dst) = self.config.folders.iter_mut().find(|f| f.id == to_folder) {
-                        dst.items.push(item);
+                    .and_then(|f| f.items.get(item_index))
+                    .cloned()
+                else {
+                    return;
+                };
+                if let Some(dst) = self.config.folders.iter_mut().find(|f| f.id == to_folder) {
+                    if dst.add(item) {
+                        self.config
+                            .folders
+                            .iter_mut()
+                            .find(|f| f.id == from_folder)
+                            .unwrap()
+                            .items
+                            .remove(item_index);
+                        self.save();
+                        self.sync_all_windows();
                     }
-                    self.save();
-                    self.sync_all_windows();
                 }
             }
             AppAction::ReorderItem {
@@ -307,11 +402,15 @@ impl AppController {
                     self.config.lock_positions,
                     self.config.glass,
                 ) {
+                    if self.edit {
+                        win.edit(true, false);
+                    }
                     self.folders.insert(id, win);
                 }
                 self.sync_all_windows();
             }
             AppAction::DeleteFolder(folder_id) => {
+                if !features::confirm("Remove this folder and its shortcuts from the desktop? Your files will stay in place."){return}
                 if let Some(ref p) = self.popup {
                     if p.folder_id == folder_id {
                         if let Some(old) = self.popup.take() {
@@ -332,6 +431,10 @@ impl AppController {
                 self.sync_all_windows();
             }
             AppAction::ToggleLock => {
+                if self.edit {
+                    self.edit = false;
+                    self.edit_all();
+                }
                 self.config.lock_positions = !self.config.lock_positions;
                 self.save();
                 self.sync_all_windows();
@@ -341,18 +444,29 @@ impl AppController {
                 set_startup_enabled(!enabled);
             }
             AppAction::OpenGlobalSettings => {
-                open_global_settings_window(self.config.glass, self.config.snap_grid);
+                settings_window::show(
+                    self.gfx.clone(),
+                    self.config.glass,
+                    self.config.snap_grid,
+                    None,
+                    "Appearance".into(),
+                );
             }
             AppAction::OpenFolderOverrideSettings(folder_id) => {
                 if let Some(fc) = self.config.folders.iter().find(|f| f.id == folder_id) {
                     let effective = self.config.glass.with_override(fc.style_override.as_ref());
-                    open_folder_override_window(folder_id, &fc.title, effective);
+                    settings_window::show(
+                        self.gfx.clone(),
+                        effective,
+                        self.config.snap_grid,
+                        Some(folder_id),
+                        format!("Tint · {}", fc.title),
+                    );
                 }
             }
             AppAction::ApplyGlobalStyle { glass, snap_grid } => {
                 self.config.glass = glass;
                 self.config.snap_grid = snap_grid;
-                self.save();
                 self.sync_all_windows();
             }
             AppAction::ApplyFolderOverride {
@@ -361,7 +475,6 @@ impl AppController {
             } => {
                 if let Some(fc) = self.config.folders.iter_mut().find(|f| f.id == folder_id) {
                     fc.style_override = style_override;
-                    self.save();
                     self.sync_all_windows();
                 }
             }
@@ -379,6 +492,7 @@ impl AppController {
                 }
             }
             AppAction::Quit => {
+                self.save();
                 if let Some(old) = self.popup.take() {
                     old.close();
                 }
@@ -399,7 +513,24 @@ unsafe extern "system" fn controller_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY => {
+            post_action(AppAction::Tools(wparam.0 as u32));
+            return LRESULT(0);
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
+            APP.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.tick();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_ACTION => {
+            if APP.with(|c| c.try_borrow().map_or(true, |a| a.is_none())) {
+                return LRESULT(0);
+            }
             let actions = drain_actions();
             for act in actions {
                 // Take controller out temporarily? No — modal dialogs like PromptAddApp pump messages,
@@ -408,6 +539,7 @@ unsafe extern "system" fn controller_wndproc(
                 if let Some(mut app) = maybe_app {
                     app.handle_action(act);
                     APP.with(|cell| *cell.borrow_mut() = Some(app));
+                    actions::resume_queue();
                 }
             }
             return LRESULT(0);
@@ -417,7 +549,11 @@ unsafe extern "system" fn controller_wndproc(
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
                     if let Some(ref mut app) = *borrow {
                         app.gfx.reload_wallpaper();
-                        app.sync_all_windows();
+                        if msg == WM_DISPLAYCHANGE {
+                            app.rebuild()
+                        } else {
+                            app.sync_all_windows();
+                        }
                     }
                 }
             });
@@ -427,14 +563,22 @@ unsafe extern "system" fn controller_wndproc(
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 let cmd = APP.with(|cell| {
-                    let borrow = cell.borrow();
+                    let Ok(borrow) = cell.try_borrow() else {
+                        return 0;
+                    };
                     if let Some(ref app) = *borrow {
                         if let Some(ref tray) = app.tray {
-                            return tray.show_menu(app.config.lock_positions, app.config.scale);
+                            return tray.show_menu(
+                                app.config.lock_positions,
+                                app.config.scale,
+                                &app.config,
+                                app.edit,
+                            );
                         }
                     }
                     0
                 });
+                actions::resume_queue();
                 match cmd {
                     TRAY_NEW_2X2 => post_action(AppAction::NewFolder(GridLayout::TWO_BY_TWO)),
                     TRAY_NEW_3X3 => post_action(AppAction::NewFolder(GridLayout::THREE_BY_THREE)),
@@ -446,6 +590,7 @@ unsafe extern "system" fn controller_wndproc(
                     TRAY_LOCK => post_action(AppAction::ToggleLock),
                     TRAY_STARTUP => post_action(AppAction::ToggleStartup),
                     TRAY_OPEN_CONFIG => post_action(AppAction::OpenConfigFile),
+                    2000.. => post_action(AppAction::Tools(cmd)),
                     TRAY_EXIT => post_action(AppAction::Quit),
                     _ => {}
                 }
@@ -500,14 +645,50 @@ fn main() {
         set_controller_hwnd(controller_hwnd);
 
         let Ok(gfx) = GraphicsContext::new() else {
+            notice("Could not initialize Windows graphics. Check your graphics driver and Direct3D support.");
             return;
         };
         let gfx = Rc::new(gfx);
 
-        let (config, config_path) = load_or_init();
+        let (config, config_path) = match load_or_init() {
+            Ok(pair) => pair,
+            Err(e) => {
+                notice(&format!(
+                    "Cannot load layout at {}. Restore a valid file and restart. {e}",
+                    config::config_path().display()
+                ));
+                return;
+            }
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(controller_hwnd, 45, 400, None);
+        for (id, key) in [(2000, 32), (2001, 90)] {
+            if RegisterHotKey(
+                controller_hwnd,
+                id,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                key,
+            )
+            .is_err()
+            {
+                notice(
+                    "A global shortcut is unavailable. Search and Undo are also in the tray menu.",
+                );
+            }
+        }
+
         let tray = TrayIcon::new(controller_hwnd);
+        if tray.is_none() {
+            notice("Windows could not create the tray icon. Restart Glass Folders after Explorer has started.");
+            return;
+        }
 
         let mut controller = AppController {
+            undo: vec![],
+            last_style: None,
+            edit: false,
+            scan: None,
+            last_scan: std::time::Instant::now() - std::time::Duration::from_secs(6),
             gfx,
             config,
             config_path,
@@ -529,5 +710,70 @@ fn main() {
         APP.with(|cell| {
             let _ = cell.borrow_mut().take();
         });
+    }
+}
+
+#[test]
+#[ignore = "Opens temporary Windows desktop test cards. Requires an interactive GPU session."]
+fn desktop_smoke() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let gfx = Rc::new(GraphicsContext::new().unwrap());
+        let p = std::env::temp_dir().join(format!("glass-{}.toml", uuid::Uuid::new_v4()));
+        let mut app = AppController {
+            gfx,
+            config: AppConfig::default(),
+            config_path: p.clone(),
+            controller_hwnd: HWND::default(),
+            tray: None,
+            folders: HashMap::new(),
+            popup: None,
+            undo: vec![],
+            last_style: None,
+            edit: false,
+            scan: None,
+            last_scan: std::time::Instant::now(),
+        };
+        app.spawn_all_folders();
+        assert_eq!(app.folders.len(), 2);
+        let src = app.config.folders[0].id.clone();
+        let dst = app.config.folders[1].id.clone();
+        let rc = app.folders[&dst].rect();
+        app.handle_action(AppAction::DropIcon(
+            src.clone(),
+            0,
+            rc.left + 15,
+            rc.top + 15,
+        ));
+        for action in drain_actions() {
+            app.handle_action(action);
+        }
+        assert_eq!(app.config.folders[1].items.len(), 7);
+        app.handle_action(AppAction::Tools(2001));
+        assert_eq!(app.config.folders[0].items.len(), 4);
+        app.handle_action(AppAction::Tools(2005));
+        app.handle_action(AppAction::Tools(2005));
+        app.handle_action(AppAction::OpenPopup(src));
+        let hwnd = app.popup.as_ref().unwrap().hwnd;
+        SendMessageW(hwnd, WM_KEYDOWN, WPARAM(39), LPARAM(0));
+        SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0));
+        app.handle_action(AppAction::DestroyPopupNow);
+        app.handle_action(AppAction::OpenGlobalSettings);
+        let panel = FindWindowW(w!("GlassFoldersAppearance"), None).unwrap();
+        let mut pid = 0;
+        GetWindowThreadProcessId(panel, Some(&mut pid));
+        assert_eq!(pid, std::process::id());
+        SendMessageW(panel, WM_KEYDOWN, WPARAM(39), LPARAM(0));
+        SendMessageW(panel, WM_KEYDOWN, WPARAM(27), LPARAM(0));
+        for action in drain_actions() {
+            app.handle_action(action);
+        }
+        assert_eq!(app.config.glass.blur_radius, 19.0);
+        for (_, win) in app.folders.drain() {
+            win.destroy();
+        }
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(p.with_extension("toml.bak")).unwrap();
     }
 }

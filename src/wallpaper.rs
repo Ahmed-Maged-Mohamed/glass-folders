@@ -80,7 +80,7 @@ pub fn create_d2d_wallpaper_bitmap(
     }
 }
 
-fn monitor_rect_for_point(x: i32, y: i32) -> RECT {
+pub fn monitor_rect_for_point(x: i32, y: i32) -> RECT {
     unsafe {
         let mon = MonitorFromPoint(
             windows::Win32::Foundation::POINT { x, y },
@@ -106,11 +106,9 @@ fn monitor_rect_for_point(x: i32, y: i32) -> RECT {
 fn resolve_wallpaper_path(x: i32, y: i32) -> Option<PathBuf> {
     // 1. Try IDesktopWallpaper per-monitor (works for multi-monitor & Windows Spotlight)
     unsafe {
-        if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(
-            &DesktopWallpaper,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) {
+        if let Ok(dw) =
+            CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_INPROC_SERVER)
+        {
             if let Ok(count) = dw.GetMonitorDevicePathCount() {
                 for i in 0..count {
                     if let Ok(id) = dw.GetMonitorDevicePathAt(i) {
@@ -176,7 +174,11 @@ fn resolve_wallpaper_path(x: i32, y: i32) -> Option<PathBuf> {
     None
 }
 
-fn decode_and_fill_wallpaper(path: &PathBuf, target_w: u32, target_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+fn decode_and_fill_wallpaper(
+    path: &PathBuf,
+    target_w: u32,
+    target_h: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
     use std::os::windows::ffi::OsStrExt;
     unsafe {
         let factory: IWICImagingFactory =
@@ -239,11 +241,34 @@ fn decode_and_fill_wallpaper(path: &PathBuf, target_w: u32, target_h: u32) -> Op
 
         let stride = target_w * 4;
         let mut buf = vec![0u8; (stride * target_h) as usize];
-        converter
-            .CopyPixels(&clip_rect, stride, &mut buf)
-            .ok()?;
+        converter.CopyPixels(&clip_rect, stride, &mut buf).ok()?;
 
         let _ = PWSTR::null();
         Some((buf, target_w, target_h))
+    }
+}
+
+impl WallpaperPixels {
+    pub fn luminance(&self, rc: RECT) -> f32 {
+        let mut sum = 0.0;
+        for row in 0..5 {
+            for col in 0..7 {
+                let x = (((rc.left + (rc.right - rc.left) * (2 * col + 1) / 14
+                    - self.monitor_rect.left) as f32
+                    * self.downscale)
+                    .max(0.0) as u32)
+                    .min(self.width - 1);
+                let y = (((rc.top + (rc.bottom - rc.top) * (2 * row + 1) / 10
+                    - self.monitor_rect.top) as f32
+                    * self.downscale)
+                    .max(0.0) as u32)
+                    .min(self.height - 1);
+                let i = ((y * self.width + x) * 4) as usize;
+                sum += self.pbgra[i] as f32 * 0.072
+                    + self.pbgra[i + 1] as f32 * 0.715
+                    + self.pbgra[i + 2] as f32 * 0.213;
+            }
+        }
+        sum / (35.0 * 255.0)
     }
 }

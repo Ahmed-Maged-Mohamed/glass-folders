@@ -60,7 +60,13 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_menu(&self, lock_positions: bool, scale: CardScale) -> u32 {
+    pub fn show_menu(
+        &self,
+        lock_positions: bool,
+        scale: CardScale,
+        cfg: &crate::config::AppConfig,
+        edit: bool,
+    ) -> u32 {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return 0;
@@ -71,7 +77,12 @@ impl TrayIcon {
             };
             let _ = AppendMenuW(new_sub, MF_STRING, TRAY_NEW_2X2 as usize, w!("2×2 Folder"));
             let _ = AppendMenuW(new_sub, MF_STRING, TRAY_NEW_3X3 as usize, w!("3×3 Folder"));
-            let _ = AppendMenuW(new_sub, MF_STRING, TRAY_NEW_2X4 as usize, w!("2×4 Wide Folder"));
+            let _ = AppendMenuW(
+                new_sub,
+                MF_STRING,
+                TRAY_NEW_2X4 as usize,
+                w!("2×4 Wide Folder"),
+            );
 
             let Ok(scale_sub) = CreatePopupMenu() else {
                 let _ = DestroyMenu(new_sub);
@@ -80,42 +91,131 @@ impl TrayIcon {
             };
             let _ = AppendMenuW(
                 scale_sub,
-                MF_STRING | if scale == CardScale::Small { MF_CHECKED } else { MF_UNCHECKED },
+                MF_STRING
+                    | if scale == CardScale::Small {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
                 TRAY_SCALE_SMALL as usize,
                 w!("Small"),
             );
             let _ = AppendMenuW(
                 scale_sub,
-                MF_STRING | if scale == CardScale::Medium { MF_CHECKED } else { MF_UNCHECKED },
+                MF_STRING
+                    | if scale == CardScale::Medium {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
                 TRAY_SCALE_MEDIUM as usize,
                 w!("Medium"),
             );
             let _ = AppendMenuW(
                 scale_sub,
-                MF_STRING | if scale == CardScale::Large { MF_CHECKED } else { MF_UNCHECKED },
+                MF_STRING
+                    | if scale == CardScale::Large {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
                 TRAY_SCALE_LARGE as usize,
                 w!("Large"),
             );
 
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                2000,
+                w!("Search shortcuts…\tCtrl+Alt+Space"),
+            );
+            let _ = AppendMenuW(menu, MF_STRING, 2001, w!("Undo change\tCtrl+Alt+Z"));
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, name) in std::iter::once(&cfg.active)
+                    .chain(cfg.workspaces.keys())
+                    .enumerate()
+                {
+                    let title = HSTRING::from(if name.is_empty() {
+                        "Default".to_string()
+                    } else {
+                        name.replace('&', "&&")
+                    });
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING | if i == 0 { MF_CHECKED } else { MF_UNCHECKED },
+                        2100 + i,
+                        PCWSTR(title.as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(sub, MF_STRING, 2002, w!("New workspace…"));
+                let _ = AppendMenuW(sub, MF_STRING, 2003, w!("Export all layouts…"));
+                let _ = AppendMenuW(sub, MF_STRING, 2004, w!("Import layouts…"));
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Workspaces"));
+            }
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if edit { MF_CHECKED } else { MF_UNCHECKED },
+                2005,
+                w!("Edit all folders"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING
+                    | if cfg.auto_hide {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                2006,
+                w!("Fade when desktop is inactive"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(new_sub, MF_STRING, 2007, w!("Smart folder from directory…"));
             let _ = AppendMenuW(menu, MF_POPUP, new_sub.0 as usize, w!("New Folder"));
             let _ = AppendMenuW(menu, MF_POPUP, scale_sub.0 as usize, w!("Card Size"));
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_SETTINGS as usize, w!("Appearance Settings…"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                TRAY_SETTINGS as usize,
+                w!("Appearance Settings…"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
                 menu,
-                MF_STRING | if lock_positions { MF_CHECKED } else { MF_UNCHECKED },
+                MF_STRING
+                    | if lock_positions {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
                 TRAY_LOCK as usize,
                 w!("Lock Folder Positions"),
             );
             let _ = AppendMenuW(
                 menu,
-                MF_STRING | if is_startup_enabled() { MF_CHECKED } else { MF_UNCHECKED },
+                MF_STRING
+                    | if is_startup_enabled() {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
                 TRAY_STARTUP as usize,
                 w!("Start with Windows"),
             );
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN_CONFIG as usize, w!("Open Config File"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                TRAY_OPEN_CONFIG as usize,
+                w!("Open Config File"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_EXIT as usize, w!("Exit Glass Folders"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                TRAY_EXIT as usize,
+                w!("Exit Glass Folders"),
+            );
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

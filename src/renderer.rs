@@ -17,16 +17,17 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 #[derive(Debug, Default, Clone)]
 pub struct FolderRenderState {
+    pub light_title: bool,
     pub hovered_slot: Option<usize>,
     pub pressed_slot: Option<usize>,
     pub slot_hover: Vec<f32>,
@@ -46,9 +47,6 @@ pub struct PopupRenderState {
     pub item_hover: Vec<f32>,
     pub hovered_add: bool,
     pub add_hover: f32,
-    pub open_progress: f32,
-    pub is_closing: bool,
-    pub origin_offset: (f32, f32),
     pub dragging_from: Option<usize>,
     pub dragging_to: Option<usize>,
     pub drag_cursor: (f32, f32),
@@ -166,11 +164,11 @@ pub fn build_preblurred_wallpaper(
     }
 }
 
-fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+pub fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
+pub fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.x,
         top: r.y,
@@ -188,7 +186,7 @@ fn inset_rect(r: RectF, dx: f32, dy: f32) -> RectF {
     }
 }
 
-fn make_text_format(
+pub fn make_text_format(
     dwrite: &IDWriteFactory,
     size: f32,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
@@ -229,7 +227,7 @@ fn make_text_format(
 /// 2. Real GPU Gaussian-blurred desktop wallpaper sampled at exact screen coordinates
 /// 3. Subtle translucent tint wash + diagonal liquid-glass sheen
 /// 4. Crisp multi-stop specular rim around the card
-fn draw_frosted_glass_card(
+pub fn draw_frosted_glass_card(
     ctx: &ID2D1DeviceContext,
     backdrop: &BackdropContext<'_>,
     w: f32,
@@ -361,11 +359,11 @@ fn draw_specular_card_rim(
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: color(1.0, 1.0, 1.0, (base_a * 1.45).min(0.92)),
+                color: color(1.0, 1.0, 1.0, (base_a * 1.60).min(0.92)),
             },
             D2D1_GRADIENT_STOP {
                 position: 0.45,
-                color: color(1.0, 1.0, 1.0, base_a * 0.48),
+                color: color(1.0, 1.0, 1.0, base_a * 0.37),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
@@ -401,7 +399,7 @@ fn draw_specular_card_rim(
     }
 }
 
-fn draw_shadowed_text(
+pub fn draw_shadowed_text(
     ctx: &ID2D1DeviceContext,
     fmt: &IDWriteTextFormat,
     text: &str,
@@ -410,7 +408,14 @@ fn draw_shadowed_text(
 ) {
     let wide: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        if let Ok(shadow) = ctx.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.72), None) {
+        if let Ok(shadow) = ctx.CreateSolidColorBrush(
+            &if text_color.r < 0.2 {
+                color(1.0, 1.0, 1.0, 0.50)
+            } else {
+                color(0.0, 0.0, 0.0, 0.72)
+            },
+            None,
+        ) {
             let mut srect = to_d2d_rect(rect);
             srect.top += 1.25;
             srect.bottom += 1.25;
@@ -477,7 +482,7 @@ pub fn render_folder(
         let cap = metrics.capacity();
         let has_overflow = metrics.has_overflow(folder.items.len());
 
-        if folder.items.is_empty() {
+        if folder.items.is_empty() && folder.directory.is_none() {
             if let Ok(brush) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.42), None) {
                 let cx = metrics.card_w * 0.5;
                 let cy = metrics.card_h * 0.5;
@@ -501,15 +506,38 @@ pub fn render_folder(
             for idx in 0..cap {
                 let is_overflow_slot = has_overflow && idx == cap - 1;
                 if !is_overflow_slot && idx >= folder.items.len() {
+                    if state.hovered_slot == Some(idx) && folder.directory.is_none() {
+                        let slot = metrics.slot_rect(idx);
+                        if let Some(fmt) = make_text_format(
+                            dwrite,
+                            slot.w * 0.52,
+                            DWRITE_FONT_WEIGHT_MEDIUM,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        ) {
+                            draw_shadowed_text(ctx, &fmt, "+", slot, color(1.0, 1.0, 1.0, 0.80));
+                        }
+                    }
                     continue;
                 }
 
                 let mut slot = metrics.slot_rect(idx);
-                let h_t = state.slot_hover.get(idx).copied().unwrap_or(if state.hovered_slot == Some(idx) { 1.0 } else { 0.0 });
-                let p_t = state.slot_press.get(idx).copied().unwrap_or(if state.pressed_slot == Some(idx) { 1.0 } else { 0.0 });
+                let h_t = state.slot_hover.get(idx).copied().unwrap_or(
+                    if state.hovered_slot == Some(idx) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+                let p_t = state.slot_press.get(idx).copied().unwrap_or(
+                    if state.pressed_slot == Some(idx) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
 
                 // Smooth spring-like scale inset from animated hover & press
-                let delta = -1.6 * h_t + 2.2 * p_t;
+                let delta = -slot.w.min(72.0) * 0.045 * h_t + 2.2 * p_t;
                 if delta.abs() > 0.01 {
                     slot = inset_rect(slot, delta, delta);
                 }
@@ -523,6 +551,15 @@ pub fn render_folder(
                     radiusX: tile_radius,
                     radiusY: tile_radius,
                 };
+                for k in 1..=4 {
+                    let mut shadow = rr;
+                    shadow.rect.top += k as f32;
+                    shadow.rect.bottom += k as f32;
+                    if let Ok(brush) = ctx.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.028), None)
+                    {
+                        ctx.FillRoundedRectangle(&shadow, &brush);
+                    }
+                }
                 if let Ok(fill) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, fill_a), None) {
                     ctx.FillRoundedRectangle(&rr, &fill);
                 }
@@ -559,9 +596,48 @@ pub fn render_folder(
                             );
                         }
                     }
+                    let n = folder.items.len() - cap + 1;
+                    let size = (slot.w * 0.34).clamp(12.0, 21.0);
+                    let width = (size * 1.6).min(slot.w);
+                    let badge = RectF {
+                        x: slot.x + slot.w - width + 1.0,
+                        y: slot.y + slot.h - size + 1.0,
+                        w: width,
+                        h: size,
+                    };
+                    if let Ok(brush) =
+                        ctx.CreateSolidColorBrush(&color(0.09, 0.14, 0.23, 0.96), None)
+                    {
+                        ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: to_d2d_rect(badge),
+                                radiusX: size / 2.0,
+                                radiusY: size / 2.0,
+                            },
+                            &brush,
+                        );
+                    }
+                    if let Some(fmt) = make_text_format(
+                        dwrite,
+                        size * 0.56,
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    ) {
+                        draw_shadowed_text(
+                            ctx,
+                            &fmt,
+                            &if n > 99 {
+                                "99+".into()
+                            } else {
+                                format!("+{n}")
+                            },
+                            badge,
+                            color(1.0, 1.0, 1.0, 1.0),
+                        );
+                    }
                 } else {
                     // Tighter icon padding so icons look bold & large inside each glass tile
-                    let icon_pad = slot.w * 0.10;
+                    let icon_pad = (slot.w * 0.105).round();
                     let irect = inset_rect(slot, icon_pad, icon_pad);
                     if let Some(bmp) = icons.get_or_load(ctx, &folder.items[idx].target) {
                         let drect = to_d2d_rect(irect);
@@ -596,8 +672,9 @@ pub fn render_folder(
             if let Some(ref label) = state.tooltip_label {
                 let a = state.tooltip_alpha.clamp(0.0, 1.0);
                 let slide_y = (1.0 - a) * 5.0;
-                let pill_w =
-                    (metrics.card_w - 20.0).max(40.0).min((label.len() as f32 * 7.2 + 20.0).max(56.0));
+                let pill_w = (metrics.card_w - 20.0)
+                    .max(40.0)
+                    .min((label.len() as f32 * 7.2 + 20.0).max(56.0));
                 let pill_h = 22.0;
                 let pill = RectF {
                     x: (metrics.card_w - pill_w) * 0.5,
@@ -610,7 +687,8 @@ pub fn render_folder(
                     radiusX: 10.0,
                     radiusY: 10.0,
                 };
-                if let Ok(bg) = ctx.CreateSolidColorBrush(&color(0.06, 0.06, 0.09, 0.80 * a), None) {
+                if let Ok(bg) = ctx.CreateSolidColorBrush(&color(0.06, 0.06, 0.09, 0.80 * a), None)
+                {
                     ctx.FillRoundedRectangle(&prr, &bg);
                 }
                 if let Ok(br) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.26 * a), None) {
@@ -720,7 +798,9 @@ pub fn render_folder(
             } else {
                 "Drag edge to resize • Esc done".to_string()
             };
-            let bw = (metrics.card_w - 14.0).max(52.0).min((badge_text.len() as f32 * 6.5 + 16.0).max(74.0));
+            let bw = (metrics.card_w - 14.0)
+                .max(52.0)
+                .min((badge_text.len() as f32 * 6.5 + 16.0).max(74.0));
             let bh = 20.0;
             let brect = RectF {
                 x: (metrics.card_w - bw) * 0.5,
@@ -758,7 +838,11 @@ pub fn render_folder(
                 &fmt,
                 &folder.title,
                 metrics.label_rect(),
-                color(1.0, 1.0, 1.0, 0.98),
+                if state.light_title {
+                    color(0.045, 0.055, 0.08, 1.0)
+                } else {
+                    color(1.0, 1.0, 1.0, 0.98)
+                },
             );
         }
 
@@ -868,45 +952,45 @@ pub fn render_popup(
             );
         }
 
-        // "+" Add button in header
-        let add_rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(layout.add_btn),
-            radiusX: 8.0,
-            radiusY: 8.0,
-        };
-        let add_bg = 0.12 + 0.16 * state.add_hover.clamp(0.0, 1.0);
-        if let Ok(b) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, add_bg), None) {
-            ctx.FillRoundedRectangle(&add_rr, &b);
-        }
-        if let Ok(b) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.30), None) {
-            ctx.DrawRoundedRectangle(&add_rr, &b, 1.0, None);
-        }
-        if let Some(fmt) = make_text_format(
-            dwrite,
-            17.0,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        ) {
-            draw_shadowed_text(ctx, &fmt, "+", layout.add_btn, color(1.0, 1.0, 1.0, 0.95));
-        }
+        if folder.directory.is_none() {
+            let add_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(layout.add_btn),
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            let add_bg = 0.12 + 0.16 * state.add_hover.clamp(0.0, 1.0);
+            if let Ok(b) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, add_bg), None) {
+                ctx.FillRoundedRectangle(&add_rr, &b);
+            }
+            if let Ok(b) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.30), None) {
+                ctx.DrawRoundedRectangle(&add_rr, &b, 1.0, None);
+            }
+            if let Some(fmt) = make_text_format(
+                dwrite,
+                17.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ) {
+                draw_shadowed_text(ctx, &fmt, "+", layout.add_btn, color(1.0, 1.0, 1.0, 0.95));
+            }
 
-        // Subtle divider line
-        if let Ok(div) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.16), None) {
-            ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: layout.pad,
-                    y: layout.header_h,
-                },
-                D2D_POINT_2F {
-                    x: layout.width - layout.pad,
-                    y: layout.header_h,
-                },
-                &div,
-                1.0,
-                None,
-            );
+            // Subtle divider line
+            if let Ok(div) = ctx.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.16), None) {
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: layout.pad,
+                        y: layout.header_h,
+                    },
+                    D2D_POINT_2F {
+                        x: layout.width - layout.pad,
+                        y: layout.header_h,
+                    },
+                    &div,
+                    1.0,
+                    None,
+                );
+            }
         }
-
         // Clip item grid region
         let grid_clip = D2D_RECT_F {
             left: 0.0,
@@ -934,27 +1018,24 @@ pub fn render_popup(
                 w: cell.w - 12.0,
                 h: cell.w - 12.0,
             };
-            let h_t = state
-                .item_hover
-                .get(idx)
-                .copied()
-                .unwrap_or(if state.hovered_item == Some(idx) { 1.0 } else { 0.0 });
+            let h_t =
+                state
+                    .item_hover
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(if state.hovered_item == Some(idx) {
+                        1.0
+                    } else {
+                        0.0
+                    });
             if h_t > 0.01 {
                 icon_tile = inset_rect(icon_tile, -1.5 * h_t, -1.5 * h_t);
             }
             let is_drag_src = state.dragging_from == Some(idx);
             let is_drag_dst = state.dragging_to == Some(idx) && state.dragging_from.is_some();
 
-            let fill_a = if is_drag_dst {
-                0.26
-            } else {
-                0.06 + 0.10 * h_t
-            };
-            let rim_a = if is_drag_dst {
-                0.78
-            } else {
-                0.22 + 0.24 * h_t
-            };
+            let fill_a = if is_drag_dst { 0.26 } else { 0.06 + 0.10 * h_t };
+            let rim_a = if is_drag_dst { 0.78 } else { 0.22 + 0.24 * h_t };
 
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_d2d_rect(icon_tile),

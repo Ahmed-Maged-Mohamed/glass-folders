@@ -46,6 +46,9 @@ struct SnapGlide {
 }
 
 struct FolderInner {
+    faded: bool,
+    editing: bool,
+    velocity: Vec<f32>,
     hwnd: HWND,
     gfx: Rc<GraphicsContext>,
     surface: GlassSurface,
@@ -80,12 +83,19 @@ struct FolderInner {
 }
 
 impl FolderInner {
-    fn ensure_wallpaper(&mut self) {
+    fn ensure_wallpaper(&mut self, rc: RECT) {
+        let mon = crate::wallpaper::monitor_rect_for_point(
+            (rc.left + rc.right) / 2,
+            (rc.top + rc.bottom) / 2,
+        );
         let cur_gen = self.gfx.wallpaper_gen();
-        let need_raw = self.wallpaper_gen != cur_gen || self.wallpaper_bmp.is_none();
+        let need_raw = self.wallpaper_gen != cur_gen || self.wallpaper_mon_rect != mon;
         if need_raw {
+            self.wallpaper_mon_rect = mon;
+            self.wallpaper_bmp = None;
+            self.blurred_bmp = None;
             let ctx = &self.surface.d2d_ctx;
-            if let Some((bmp, mon, ds)) = self.gfx.with_wallpaper(|wp| {
+            if let Some((bmp, mon, ds)) = self.gfx.with_wallpaper(mon, |wp| {
                 (
                     create_d2d_wallpaper_bitmap(ctx, wp),
                     wp.monitor_rect,
@@ -144,25 +154,30 @@ impl FolderInner {
         let mut keep_running = false;
 
         for i in 0..cap {
-            let h_target = if self.render_state.hovered_slot == Some(i) && !self.render_state.resize_mode {
-                1.0
-            } else {
-                0.0
-            };
+            let h_target =
+                if self.render_state.hovered_slot == Some(i) && !self.render_state.resize_mode {
+                    1.0
+                } else {
+                    0.0
+                };
             let h_cur = self.render_state.slot_hover[i];
-            let h_next = h_cur + (h_target - h_cur) * 0.28;
-            if (h_target - h_next).abs() > 0.008 {
+            self.velocity.resize(cap, 0.0);
+            self.velocity[i] = 0.61 * self.velocity[i] + 0.19 * (h_target - h_cur);
+            let h_next = h_cur + self.velocity[i];
+            if (h_target - h_next).abs() > 0.008 || self.velocity[i].abs() > 0.008 {
                 self.render_state.slot_hover[i] = h_next;
                 keep_running = true;
             } else {
+                self.velocity[i] = 0.0;
                 self.render_state.slot_hover[i] = h_target;
             }
 
-            let p_target = if self.render_state.pressed_slot == Some(i) && !self.render_state.resize_mode {
-                1.0
-            } else {
-                0.0
-            };
+            let p_target =
+                if self.render_state.pressed_slot == Some(i) && !self.render_state.resize_mode {
+                    1.0
+                } else {
+                    0.0
+                };
             let p_cur = self.render_state.slot_press[i];
             let p_next = p_cur + (p_target - p_cur) * 0.40;
             if (p_target - p_next).abs() > 0.008 {
@@ -174,9 +189,11 @@ impl FolderInner {
         }
 
         // Smooth hover tooltip fade
-        let has_hover_tip = !self.render_state.resize_mode && self.render_state.hovered_slot.is_some();
+        let has_hover_tip =
+            !self.render_state.resize_mode && self.render_state.hovered_slot.is_some();
         let tip_target = if has_hover_tip { 1.0 } else { 0.0 };
-        let tip_next = self.render_state.tooltip_alpha + (tip_target - self.render_state.tooltip_alpha) * 0.24;
+        let tip_next =
+            self.render_state.tooltip_alpha + (tip_target - self.render_state.tooltip_alpha) * 0.24;
         if (tip_target - tip_next).abs() > 0.01 {
             self.render_state.tooltip_alpha = tip_next;
             keep_running = true;
@@ -199,10 +216,10 @@ impl FolderInner {
             let elapsed = glide.started_at.elapsed().as_secs_f32();
             let t = (elapsed / glide.duration_secs).clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - t).powi(3);
-            let gx = glide.start_pos.0 as f32
-                + (glide.target_pos.0 - glide.start_pos.0) as f32 * ease;
-            let gy = glide.start_pos.1 as f32
-                + (glide.target_pos.1 - glide.start_pos.1) as f32 * ease;
+            let gx =
+                glide.start_pos.0 as f32 + (glide.target_pos.0 - glide.start_pos.0) as f32 * ease;
+            let gy =
+                glide.start_pos.1 as f32 + (glide.target_pos.1 - glide.start_pos.1) as f32 * ease;
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -225,11 +242,27 @@ impl FolderInner {
     }
 
     fn redraw(&mut self) {
-        self.ensure_wallpaper();
         let mut rc = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut rc);
         }
+        self.ensure_wallpaper(rc);
+        let light = self
+            .gfx
+            .with_wallpaper(self.wallpaper_mon_rect, |wp| wp.luminance(rc))
+            .unwrap_or(0.3);
+        let mut style = self.style;
+        style.tint_opacity = (style.tint_opacity + 0.24 * (light - 0.38).max(0.0)).min(0.94);
+        self.render_state.light_title = self
+            .gfx
+            .with_wallpaper(self.wallpaper_mon_rect, |wp| {
+                wp.luminance(RECT {
+                    top: rc.bottom - (26.0 * self.dpi_scale) as i32,
+                    ..rc
+                })
+            })
+            .unwrap_or(0.3)
+            > 0.62;
         let backdrop = BackdropContext {
             d2d_factory: &self.gfx.d2d_factory,
             blurred_wallpaper: self.blurred_bmp.as_ref(),
@@ -245,7 +278,7 @@ impl FolderInner {
             &mut self.icons,
             &self.folder,
             &self.metrics,
-            self.style,
+            style,
             &self.render_state,
         );
         self.surface.present();
@@ -321,6 +354,16 @@ impl FolderWindow {
             RegisterClassW(&wc);
 
             let metrics = CardMetrics::compute_with_size(folder.grid, scale, folder.custom_size);
+            let mut folder = folder;
+            let work = work_area_for_point(folder.x, folder.y);
+            (folder.x, folder.y) = snap_position(
+                folder.x,
+                folder.y,
+                metrics.total_w as i32,
+                metrics.total_h as i32,
+                1,
+                work,
+            );
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 class_name,
@@ -341,6 +384,7 @@ impl FolderWindow {
             let dpi_scale = dpi / 96.0;
             let px_w = (metrics.total_w * dpi_scale).round() as i32;
             let px_h = (metrics.total_h * dpi_scale).round() as i32;
+            (folder.x, folder.y) = snap_position(folder.x, folder.y, px_w, px_h, 1, work);
 
             let _ = SetWindowPos(
                 hwnd,
@@ -359,6 +403,9 @@ impl FolderWindow {
 
             let folder_id = folder.id.clone();
             let mut inner = FolderInner {
+                faded: false,
+                editing: false,
+                velocity: vec![],
                 hwnd,
                 gfx,
                 surface,
@@ -405,6 +452,28 @@ impl FolderWindow {
         }
     }
 
+    pub fn fade(&self, fade: bool) {
+        unsafe {
+            if let Ok(mut st) = (*self.inner_ptr).try_borrow_mut() {
+                if fade != st.faded {
+                    st.faded = fade;
+                    st.surface.fade(if fade { 0.16 } else { 1.0 });
+                }
+            }
+        }
+    }
+    pub fn edit(&self, edit: bool, locked: bool) {
+        unsafe {
+            let mut st = (*self.inner_ptr).borrow_mut();
+            st.editing = edit;
+            st.locked = locked && !edit;
+            if edit {
+                st.enter_resize_mode()
+            } else {
+                st.exit_resize_mode()
+            }
+        }
+    }
     pub fn sync(
         &self,
         folder: FolderConfig,
@@ -423,11 +492,14 @@ impl FolderWindow {
                 || inner.folder.custom_size != folder.custom_size
                 || inner.scale != scale;
             let effective_style = global_style.with_override(folder.style_override.as_ref());
+            let (x, y) = (inner.folder.x, inner.folder.y);
             inner.folder = folder;
+            inner.folder.x = x;
+            inner.folder.y = y;
             inner.other_folders = other_folders;
             inner.scale = scale;
             inner.snap_grid = snap_grid;
-            inner.locked = locked;
+            inner.locked = locked && !inner.editing;
             inner.style = effective_style;
             if layout_changed {
                 inner.apply_layout_and_resize();
@@ -467,6 +539,7 @@ unsafe extern "system" fn folder_wndproc(
     let cell = &*ptr;
 
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => return LRESULT(0),
         WM_WINDOWPOSCHANGING => {
             let wp = &mut *(lparam.0 as *mut WINDOWPOS);
             wp.hwndInsertAfter = HWND_BOTTOM;
@@ -475,7 +548,13 @@ unsafe extern "system" fn folder_wndproc(
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 96.0 {
-                let mut inner = cell.borrow_mut();
+                let Ok(mut inner) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let suggested = &*(lparam.0 as *const RECT);
+                inner.folder.x = suggested.left;
+                inner.folder.y = suggested.top;
+                inner.blurred_bmp = None;
                 inner.dpi_scale = new_dpi / 96.0;
                 inner.apply_layout_and_resize();
             }
@@ -514,7 +593,11 @@ unsafe extern "system" fn folder_wndproc(
             if wparam.0 == VK_ESCAPE.0 as usize {
                 let mut inner = cell.borrow_mut();
                 if inner.render_state.resize_mode {
-                    inner.exit_resize_mode();
+                    if inner.editing {
+                        post_action(AppAction::Tools(2005));
+                    } else {
+                        inner.exit_resize_mode();
+                    }
                     return LRESULT(0);
                 }
             }
@@ -579,7 +662,7 @@ unsafe extern "system" fn folder_wndproc(
             }
 
             // Hovering over resize handles in Resize Mode
-            if inner.render_state.resize_mode {
+            if inner.render_state.resize_mode && (!inner.mouse_down || !inner.editing) {
                 let h = inner.metrics.hit_test_resize(dip_x, dip_y);
                 if h != inner.render_state.active_handle {
                     inner.render_state.active_handle = h;
@@ -589,7 +672,34 @@ unsafe extern "system" fn folder_wndproc(
             }
 
             // Dragging the folder to reposition
-            if inner.mouse_down && !inner.locked {
+            if inner.mouse_down && matches!(inner.pressed_hit, Some(CardHit::Item(_))) {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                if inner.is_dragging
+                    || (pt.x - inner.drag_start_screen.x)
+                        .abs()
+                        .max((pt.y - inner.drag_start_screen.y).abs())
+                        > 6
+                {
+                    let _ = KillTimer(hwnd, TIMER_LONG_PRESS);
+                    inner.is_dragging = true;
+                    if let Some(CardHit::Item(i)) = inner.pressed_hit {
+                        inner.render_state.hovered_slot = Some(i);
+                        inner.render_state.tooltip_label = Some("Move to folder".into());
+                        inner.start_anim();
+                    }
+                    if let Ok(cur) =
+                        LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_HAND)
+                    {
+                        SetCursor(cur);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            if inner.mouse_down
+                && !inner.locked
+                && !matches!(inner.pressed_hit, Some(CardHit::Item(_)))
+            {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let dx = pt.x - inner.drag_start_screen.x;
@@ -622,6 +732,8 @@ unsafe extern "system" fn folder_wndproc(
                 .metrics
                 .hit_test(dip_x, dip_y, inner.folder.items.len());
             let new_hover = match hit {
+                CardHit::EmptySlot => (0..inner.metrics.capacity())
+                    .find(|i| inner.metrics.slot_rect(*i).contains(dip_x, dip_y)),
                 CardHit::Item(i) => Some(i),
                 CardHit::Overflow => Some(inner.metrics.capacity() - 1),
                 _ => None,
@@ -644,7 +756,8 @@ unsafe extern "system" fn folder_wndproc(
         WM_MOUSELEAVE => {
             let mut inner = cell.borrow_mut();
             inner.tracking_mouse = false;
-            if inner.render_state.hovered_slot.is_some() || inner.render_state.pressed_slot.is_some()
+            if inner.render_state.hovered_slot.is_some()
+                || inner.render_state.pressed_slot.is_some()
             {
                 inner.render_state.hovered_slot = None;
                 inner.render_state.pressed_slot = None;
@@ -671,15 +784,19 @@ unsafe extern "system" fn folder_wndproc(
                     SetCapture(hwnd);
                     inner.redraw();
                     return LRESULT(0);
-                } else {
+                } else if !inner.editing {
                     inner.exit_resize_mode();
                     return LRESULT(0);
                 }
             }
 
-            let hit = inner
-                .metrics
-                .hit_test(dip_x, dip_y, inner.folder.items.len());
+            let hit = if inner.editing {
+                CardHit::Background
+            } else {
+                inner
+                    .metrics
+                    .hit_test(dip_x, dip_y, inner.folder.items.len())
+            };
             let mut rc = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rc);
 
@@ -697,7 +814,7 @@ unsafe extern "system" fn folder_wndproc(
             };
             inner.start_anim();
             SetCapture(hwnd);
-            if !inner.locked {
+            if !inner.locked && !inner.editing {
                 let _ = SetTimer(hwnd, TIMER_LONG_PRESS, 450, None);
             }
             return LRESULT(0);
@@ -738,6 +855,13 @@ unsafe extern "system" fn folder_wndproc(
             }
 
             if was_dragging {
+                if let Some(CardHit::Item(i)) = hit {
+                    inner.render_state.hovered_slot = None;
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    post_action(AppAction::DropIcon(inner.folder.id.clone(), i, pt.x, pt.y));
+                    return LRESULT(0);
+                }
                 let snap_grid = inner.snap_grid;
                 let fid = inner.folder.id.clone();
                 let mut rc = RECT::default();
@@ -745,7 +869,23 @@ unsafe extern "system" fn folder_wndproc(
                 let w = rc.right - rc.left;
                 let h = rc.bottom - rc.top;
                 let work = work_area_for_point(rc.left + w / 2, rc.top + h / 2);
-                let (sx, sy) = snap_position(rc.left, rc.top, w, h, snap_grid, work);
+                let (gx, gy) = snap_position(rc.left, rc.top, w, h, snap_grid, work);
+                let neighbors = crate::APP.with(|app| {
+                    app.try_borrow()
+                        .ok()
+                        .and_then(|b| {
+                            b.as_ref().map(|a| {
+                                a.folders
+                                    .values()
+                                    .filter(|f| f.hwnd != hwnd)
+                                    .map(|f| f.rect())
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .unwrap_or_default()
+                });
+                let (mx, my) = magnet(rc, gx, gy, &neighbors);
+                let (sx, sy) = snap_position(mx, my, w, h, 1, work);
                 inner.folder.x = sx;
                 inner.folder.y = sy;
                 if sx != rc.left || sy != rc.top {
@@ -784,9 +924,18 @@ unsafe extern "system" fn folder_wndproc(
             return LRESULT(0);
         }
         WM_LBUTTONDBLCLK => {
+            {
+                let st = cell.borrow();
+                if ((lparam.0 >> 16) & 65535) as f32 >= st.metrics.card_h * st.dpi_scale {
+                    post_action(AppAction::PromptRename(st.folder.id.clone()));
+                    return LRESULT(0);
+                }
+            }
             let mut inner = cell.borrow_mut();
             if inner.render_state.resize_mode {
-                inner.exit_resize_mode();
+                if !inner.editing {
+                    inner.exit_resize_mode();
+                }
                 return LRESULT(0);
             }
             let fid = inner.folder.id.clone();
@@ -798,7 +947,7 @@ unsafe extern "system" fn folder_wndproc(
             let (hit, fid, grid, other_folders, target_opt, is_resize_mode, has_custom_size) = {
                 let mut inner = cell.borrow_mut();
                 let was_resize = inner.render_state.resize_mode;
-                if was_resize {
+                if was_resize && !inner.editing {
                     inner.exit_resize_mode();
                 }
                 let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / inner.dpi_scale;
@@ -1018,4 +1167,50 @@ unsafe fn show_folder_context_menu(
     );
     let _ = DestroyMenu(menu);
     cmd.0 as u32
+}
+
+fn magnet(rc: RECT, gx: i32, gy: i32, others: &[RECT]) -> (i32, i32) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let near = |v: i32, g: i32, options: Vec<i32>| {
+        options
+            .into_iter()
+            .filter(|a| a.abs_diff(v) <= 12)
+            .min_by_key(|a| a.abs_diff(v))
+            .unwrap_or(g)
+    };
+    (
+        near(
+            rc.left,
+            gx,
+            others
+                .iter()
+                .flat_map(|r| [r.left, r.right - w, r.right + 12, r.left - w - 12])
+                .collect(),
+        ),
+        near(
+            rc.top,
+            gy,
+            others
+                .iter()
+                .flat_map(|r| [r.top, r.bottom - h, r.bottom + 12, r.top - h - 12])
+                .collect(),
+        ),
+    )
+}
+#[test]
+fn magnet_respects_distance() {
+    let a = RECT {
+        left: 40,
+        top: 40,
+        right: 140,
+        bottom: 140,
+    };
+    let b = RECT {
+        left: 154,
+        top: 75,
+        right: 254,
+        bottom: 175,
+    };
+    assert_eq!(magnet(b, 160, 80, &[a]), (152, 80));
 }

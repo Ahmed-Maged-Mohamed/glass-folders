@@ -14,20 +14,20 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, RegisterClassW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, GWLP_USERDATA,
     IDC_ARROW, MF_POPUP, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const POPUP_TIMER_ANIM: usize = 1;
@@ -99,7 +99,11 @@ impl PopupInner {
             self.state.item_hover.resize(count, 0.0);
         }
         for i in 0..count {
-            let target = if self.state.hovered_item == Some(i) { 1.0 } else { 0.0 };
+            let target = if self.state.hovered_item == Some(i) {
+                1.0
+            } else {
+                0.0
+            };
             let cur = self.state.item_hover[i];
             let next = cur + (target - cur) * 0.28;
             if (target - next).abs() > 0.01 {
@@ -132,12 +136,19 @@ impl PopupInner {
         keep
     }
 
-    fn ensure_wallpaper(&mut self) {
+    fn ensure_wallpaper(&mut self, rc: RECT) {
+        let mon = crate::wallpaper::monitor_rect_for_point(
+            (rc.left + rc.right) / 2,
+            (rc.top + rc.bottom) / 2,
+        );
         let cur_gen = self.gfx.wallpaper_gen();
-        let need_raw = self.wallpaper_gen != cur_gen || self.wallpaper_bmp.is_none();
+        let need_raw = self.wallpaper_gen != cur_gen || self.wallpaper_mon_rect != mon;
         if need_raw {
+            self.wallpaper_mon_rect = mon;
+            self.wallpaper_bmp = None;
+            self.blurred_bmp = None;
             let ctx = &self.surface.d2d_ctx;
-            if let Some((bmp, mon, ds)) = self.gfx.with_wallpaper(|wp| {
+            if let Some((bmp, mon, ds)) = self.gfx.with_wallpaper(mon, |wp| {
                 (
                     create_d2d_wallpaper_bitmap(ctx, wp),
                     wp.monitor_rect,
@@ -167,11 +178,18 @@ impl PopupInner {
     }
 
     fn redraw(&mut self) {
-        self.ensure_wallpaper();
         let mut rc = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut rc);
         }
+        self.ensure_wallpaper(rc);
+        let light = self
+            .gfx
+            .with_wallpaper(self.wallpaper_mon_rect, |wp| wp.luminance(rc))
+            .unwrap_or(0.3);
+        let mut style = self.style;
+        style.tint_opacity = (style.tint_opacity + 0.24 * (light - 0.38).max(0.0)).min(0.94);
+
         let backdrop = BackdropContext {
             d2d_factory: &self.gfx.d2d_factory,
             blurred_wallpaper: self.blurred_bmp.as_ref(),
@@ -187,7 +205,7 @@ impl PopupInner {
             &mut self.icons,
             &self.folder,
             &self.layout,
-            self.style,
+            style,
             &self.state,
         );
         self.surface.present();
@@ -198,7 +216,11 @@ impl PopupInner {
             return None;
         }
         for idx in 0..self.folder.items.len() {
-            if self.layout.item_rect(idx, self.state.scroll_y).contains(dip_x, dip_y) {
+            if self
+                .layout
+                .item_rect(idx, self.state.scroll_y)
+                .contains(dip_x, dip_y)
+            {
                 return Some(idx);
             }
         }
@@ -287,10 +309,10 @@ impl PopupWindow {
             // Composition smoothly expands OUT OF the folder and shrinks BACK INTO it.
             let popup_cx = clamped_x as f32 + px_w as f32 * 0.5;
             let popup_cy = clamped_y as f32 + px_h as f32 * 0.5;
-            let origin_dx_px = (folder_center_x as f32 - popup_cx)
-                .clamp(-140.0 * dpi_scale, 140.0 * dpi_scale);
-            let origin_dy_px = (folder_center_y as f32 - popup_cy)
-                .clamp(-140.0 * dpi_scale, 140.0 * dpi_scale);
+            let origin_dx_px =
+                (folder_center_x as f32 - popup_cx).clamp(-140.0 * dpi_scale, 140.0 * dpi_scale);
+            let origin_dy_px =
+                (folder_center_y as f32 - popup_cy).clamp(-140.0 * dpi_scale, 140.0 * dpi_scale);
 
             DragAcceptFiles(hwnd, true);
 
@@ -357,6 +379,7 @@ impl PopupWindow {
                 ps.corner_radius = style.corner_radius.min(28.0);
                 inner.style = ps;
                 let max_s = inner.max_scroll();
+                inner.target_scroll_y = inner.target_scroll_y.min(max_s);
                 inner.state.scroll_y = inner.state.scroll_y.clamp(0.0, max_s);
                 inner.redraw();
             }
@@ -395,6 +418,10 @@ unsafe extern "system" fn popup_wndproc(
     let cell = &*ptr;
 
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            post_action(AppAction::ClosePopup);
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if wparam.0 == POPUP_TIMER_CLOSE {
                 let _ = KillTimer(hwnd, POPUP_TIMER_CLOSE);
@@ -421,6 +448,43 @@ unsafe extern "system" fn popup_wndproc(
             return LRESULT(0);
         }
         WM_KEYDOWN => {
+            let key = wparam.0;
+            if matches!(key, 13 | 35..=40) {
+                let mut inner = cell.borrow_mut();
+                let n = inner.folder.items.len();
+                if n == 0 {
+                    return LRESULT(0);
+                }
+                let i = inner.state.hovered_item.unwrap_or(0).min(n - 1);
+                if key == 13 {
+                    let target = inner.folder.items[i].target.clone();
+                    drop(inner);
+                    post_action(AppAction::ClosePopup);
+                    launch_target(&target);
+                    return LRESULT(0);
+                }
+                let cols = inner.layout.cols;
+                let next = match key {
+                    35 => n - 1,
+                    36 => 0,
+                    _ if inner.state.hovered_item.is_none() => 0,
+                    37 => i.saturating_sub(1),
+                    38 => i.saturating_sub(cols),
+                    39 => i + 1,
+                    _ => i + cols,
+                }
+                .min(n - 1);
+                inner.state.hovered_item = Some(next);
+                let rect = inner.layout.item_rect(next, inner.target_scroll_y);
+                let top = inner.layout.header_h + 8.0;
+                let bottom = inner.layout.height - 10.0;
+                inner.target_scroll_y = (inner.target_scroll_y
+                    + (rect.y - top).min(0.0)
+                    + (rect.y + rect.h - bottom).max(0.0))
+                .clamp(0.0, inner.max_scroll());
+                inner.start_anim();
+                return LRESULT(0);
+            }
             if wparam.0 == VK_ESCAPE.0 as usize {
                 post_action(AppAction::ClosePopup);
                 return LRESULT(0);
@@ -476,7 +540,9 @@ unsafe extern "system" fn popup_wndproc(
 
             let new_hover_add = inner.layout.add_btn.contains(dip_x, dip_y);
             let new_hover_item = inner.hit_item(dip_x, dip_y);
-            if new_hover_add != inner.state.hovered_add || new_hover_item != inner.state.hovered_item {
+            if new_hover_add != inner.state.hovered_add
+                || new_hover_item != inner.state.hovered_item
+            {
                 inner.state.hovered_add = new_hover_add;
                 inner.state.hovered_item = new_hover_item;
                 inner.start_anim();
@@ -495,7 +561,14 @@ unsafe extern "system" fn popup_wndproc(
             let mut inner = cell.borrow_mut();
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let max_s = inner.max_scroll();
-            inner.target_scroll_y = (inner.target_scroll_y - delta * 0.40).clamp(0.0, max_s);
+            let step = inner.layout.cell_h + inner.layout.gap;
+            let page = step
+                * ((inner.layout.height - inner.layout.header_h - 16.0) / step)
+                    .floor()
+                    .max(1.0);
+            inner.target_scroll_y =
+                (inner.target_scroll_y - delta.signum() * page).clamp(0.0, max_s);
+            inner.state.hovered_item = None;
             inner.start_anim();
             return LRESULT(0);
         }
@@ -504,7 +577,7 @@ unsafe extern "system" fn popup_wndproc(
             let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / inner.dpi_scale;
             let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / inner.dpi_scale;
 
-            if inner.layout.add_btn.contains(dip_x, dip_y) {
+            if inner.folder.directory.is_none() && inner.layout.add_btn.contains(dip_x, dip_y) {
                 let fid = inner.folder.id.clone();
                 inner.suppress_deactivate = true;
                 drop(inner);
@@ -537,6 +610,14 @@ unsafe extern "system" fn popup_wndproc(
                 let fid = inner.folder.id.clone();
                 inner.redraw();
                 drop(inner);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
+                    post_action(AppAction::DropIcon(fid, from, pt.x, pt.y));
+                    return LRESULT(0);
+                }
                 if from != to {
                     post_action(AppAction::ReorderItem {
                         folder_id: fid,
@@ -564,8 +645,14 @@ unsafe extern "system" fn popup_wndproc(
                 let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / inner.dpi_scale;
                 let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / inner.dpi_scale;
                 let hit = inner.hit_item(dip_x, dip_y);
-                let target = hit.and_then(|i| inner.folder.items.get(i).map(|it| it.target.clone()));
-                (hit, inner.folder.id.clone(), inner.other_folders.clone(), target)
+                let target =
+                    hit.and_then(|i| inner.folder.items.get(i).map(|it| it.target.clone()));
+                (
+                    hit,
+                    inner.folder.id.clone(),
+                    inner.other_folders.clone(),
+                    target,
+                )
             };
 
             if let (Some(idx), Some(target)) = (hit_item, target_opt) {
@@ -629,7 +716,15 @@ unsafe fn show_add_menu(hwnd: HWND) -> u32 {
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Add File or Shortcut…"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
     let _ = DestroyMenu(menu);
     cmd.0 as u32
 }
@@ -654,7 +749,15 @@ unsafe fn show_popup_item_menu(hwnd: HWND, other_folders: &[(String, String)]) -
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
     let _ = DestroyMenu(menu);
     cmd.0 as u32
 }

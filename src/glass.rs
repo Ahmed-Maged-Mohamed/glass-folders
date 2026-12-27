@@ -4,8 +4,6 @@ use windows::core::{h, Interface, Result};
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::Foundation::TimeSpan;
 use windows::System::DispatcherQueueController;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{Compositor, ContainerVisual, SpriteVisual};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -35,6 +33,8 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{Compositor, ContainerVisual, SpriteVisual};
 
 pub struct GraphicsContext {
     pub d3d_device: ID3D11Device,
@@ -44,7 +44,7 @@ pub struct GraphicsContext {
     pub dwrite_factory: IDWriteFactory,
     pub compositor: Compositor,
     _dispatcher_queue: DispatcherQueueController,
-    wallpaper_cache: RefCell<Option<WallpaperPixels>>,
+    wallpaper_cache: RefCell<std::collections::HashMap<(i32, i32), Option<WallpaperPixels>>>,
     wallpaper_gen: RefCell<u64>,
 }
 
@@ -82,7 +82,7 @@ impl GraphicsContext {
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let compositor = Compositor::new()?;
 
-            let initial_wp = load_wallpaper_for_point(100, 100);
+            let initial_wp = Default::default();
 
             Ok(Self {
                 d3d_device,
@@ -99,7 +99,7 @@ impl GraphicsContext {
     }
 
     pub fn reload_wallpaper(&self) {
-        *self.wallpaper_cache.borrow_mut() = load_wallpaper_for_point(100, 100);
+        self.wallpaper_cache.borrow_mut().clear();
         *self.wallpaper_gen.borrow_mut() += 1;
     }
 
@@ -107,11 +107,16 @@ impl GraphicsContext {
         *self.wallpaper_gen.borrow()
     }
 
-    pub fn with_wallpaper<F, R>(&self, f: F) -> Option<R>
+    pub fn with_wallpaper<F, R>(&self, mon: windows::Win32::Foundation::RECT, f: F) -> Option<R>
     where
         F: FnOnce(&WallpaperPixels) -> R,
     {
-        self.wallpaper_cache.borrow().as_ref().map(f)
+        self.wallpaper_cache
+            .borrow_mut()
+            .entry((mon.left, mon.top))
+            .or_insert_with(|| load_wallpaper_for_point(mon.left, mon.top))
+            .as_ref()
+            .map(f)
     }
 }
 
@@ -156,11 +161,9 @@ impl GlassSurface {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let swap_chain = gfx.dxgi_factory.CreateSwapChainForComposition(
-                &gfx.d3d_device,
-                &sc_desc,
-                None,
-            )?;
+            let swap_chain =
+                gfx.dxgi_factory
+                    .CreateSwapChainForComposition(&gfx.d3d_device, &sc_desc, None)?;
 
             let comp_interop: ICompositorInterop = gfx.compositor.cast()?;
             let comp_surface = comp_interop.CreateCompositionSurfaceForSwapChain(&swap_chain)?;
@@ -219,6 +222,13 @@ impl GlassSurface {
         Ok(())
     }
 
+    pub fn fade(&self, opacity: f32) {
+        if let Ok(anim) = self.compositor.CreateScalarKeyFrameAnimation() {
+            let _ = anim.InsertKeyFrame(1.0, opacity);
+            let _ = anim.SetDuration(windows::Foundation::TimeSpan { Duration: 2200000 });
+            let _ = self.content_visual.StartAnimation(h!("Opacity"), &anim);
+        }
+    }
     pub fn present(&self) {
         unsafe {
             let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
@@ -230,7 +240,9 @@ impl GlassSurface {
     pub fn animate_popup_open(&self, origin_dx_px: f32, origin_dy_px: f32) {
         let cx = self.width_px as f32 * 0.5;
         let cy = self.height_px as f32 * 0.5;
-        let _ = self.content_visual.SetCenterPoint(Vector3::new(cx, cy, 0.0));
+        let _ = self
+            .content_visual
+            .SetCenterPoint(Vector3::new(cx, cy, 0.0));
 
         // Springy cubic-bezier overshoot for scale & glide, crisp ease-out for opacity
         if let (Ok(spring_ease), Ok(fade_ease)) = (
@@ -258,14 +270,17 @@ impl GlassSurface {
             }
 
             if let Ok(offset_anim) = self.compositor.CreateVector3KeyFrameAnimation() {
-                let _ = offset_anim.InsertKeyFrame(0.0, Vector3::new(origin_dx_px, origin_dy_px, 0.0));
+                let _ =
+                    offset_anim.InsertKeyFrame(0.0, Vector3::new(origin_dx_px, origin_dy_px, 0.0));
                 let _ = offset_anim.InsertKeyFrameWithEasingFunction(
                     1.0,
                     Vector3::new(0.0, 0.0, 0.0),
                     &spring_ease,
                 );
                 let _ = offset_anim.SetDuration(dur_open);
-                let _ = self.content_visual.StartAnimation(h!("Offset"), &offset_anim);
+                let _ = self
+                    .content_visual
+                    .StartAnimation(h!("Offset"), &offset_anim);
             }
 
             if let Ok(op_anim) = self.compositor.CreateScalarKeyFrameAnimation() {
@@ -281,7 +296,9 @@ impl GlassSurface {
     pub fn animate_popup_close(&self, origin_dx_px: f32, origin_dy_px: f32) {
         let cx = self.width_px as f32 * 0.5;
         let cy = self.height_px as f32 * 0.5;
-        let _ = self.content_visual.SetCenterPoint(Vector3::new(cx, cy, 0.0));
+        let _ = self
+            .content_visual
+            .SetCenterPoint(Vector3::new(cx, cy, 0.0));
 
         if let Ok(ease) = self
             .compositor
@@ -308,7 +325,9 @@ impl GlassSurface {
                     &ease,
                 );
                 let _ = offset_anim.SetDuration(dur);
-                let _ = self.content_visual.StartAnimation(h!("Offset"), &offset_anim);
+                let _ = self
+                    .content_visual
+                    .StartAnimation(h!("Offset"), &offset_anim);
             }
 
             if let Ok(op_anim) = self.compositor.CreateScalarKeyFrameAnimation() {
